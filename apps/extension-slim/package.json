@@ -1,0 +1,26 @@
+{
+  "name": "@syncaction/extension-slim",
+  "version": "1.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build -b chrome",
+    "build:edge": "wxt build -b edge",
+    "zip": "wxt zip -b chrome",
+    "zip:edge": "wxt zip -b edge",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "postinstall": "wxt prepare"
+  },
+  "dependencies": {
+    "@syncaction/media": "workspace:*",
+    "@syncaction/protocol": "workspace:*",
+    "preact": "10.27.2",
+    "socket.io-client": "4.8.3",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "wxt": "0.20.27"
+  }
+}
