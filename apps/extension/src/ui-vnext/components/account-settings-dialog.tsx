@@ -222,11 +222,10 @@ export function AccountSettingsDialog({
           </button>
         </form>
       </div>
-      {notice === null ? null : (
-        <div class="inline-status inline-status--success" role="status">
-          {notice}
-        </div>
-      )}
+      {notice === null ? null : <div class="inline-status inline-status--success">{notice}</div>}
+      <div class="sr-only" role="status" aria-atomic="true">
+        {notice ?? ""}
+      </div>
     </ModalDialog>
   );
 }

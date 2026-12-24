@@ -1,5 +1,7 @@
 import type { ComponentChildren, JSX } from "preact";
+import { useEffect } from "preact/hooks";
 import type { UiStore } from "../store.js";
+import { resetAnnouncements } from "../accessibility.js";
 import { Icon } from "../icons.js";
 import { GlassMaterial } from "./glass-material.js";
 import { isPlaceholderServerOrigin } from "../../server-configuration.js";
@@ -27,6 +29,8 @@ export function AppShell({
   onOpenAccountSettings,
   children,
 }: AppShellProps): JSX.Element {
+  useEffect(() => () => resetAnnouncements(), []);
+
   const shell = store.shell.value;
   const account = shell.account;
   const selectedProfile = shell.profiles.find(
