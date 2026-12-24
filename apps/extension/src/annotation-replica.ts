@@ -1127,22 +1127,30 @@ function reconcileConfirmedOperationState(
   outbox: AnnotationOutboxItem[];
   localDrafts: AnnotationLocalDraft[];
 } {
-  const outbox = outboxInput.filter((item) => item.clientOpId !== committed.clientOpId);
-  const acceptedStrokeIds = new Set(
-    committed.results.filter((result) => result.accepted).map((result) => result.strokeId),
-  );
+  const outbox =
+    outboxInput.length === 0
+      ? []
+      : outboxInput.filter((item) => item.clientOpId !== committed.clientOpId);
+  if (localDraftsInput.length === 0) {
+    return { outbox, localDrafts: [] };
+  }
+  const resultByStrokeId = new Map<string, AnnotationCommittedOperationV2["results"][number]>();
+  for (const result of committed.results) {
+    const existing = resultByStrokeId.get(result.strokeId);
+    if (existing === undefined || (result.accepted && !existing.accepted)) {
+      resultByStrokeId.set(result.strokeId, result);
+    }
+  }
   const localDrafts: AnnotationLocalDraft[] = [];
   for (const local of localDraftsInput) {
     if (local.clientOpId !== committed.clientOpId) {
       localDrafts.push(local);
       continue;
     }
-    if (acceptedStrokeIds.has(local.draft.strokeId)) {
+    const result = resultByStrokeId.get(local.draft.strokeId);
+    if (result?.accepted) {
       continue;
     }
-    const result = committed.results.find(
-      (candidate) => candidate.strokeId === local.draft.strokeId,
-    );
     const errorCode: AnnotationLocalDraft["errorCode"] =
       result?.accepted === false ? result.code : "ANNOTATION_OPERATION_REJECTED";
     localDrafts.push({
