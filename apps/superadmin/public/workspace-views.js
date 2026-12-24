@@ -371,7 +371,9 @@ export function createWorkspaceViews({ state, document: documentObject, dom, onR
       button.setAttribute("data-action", "view-devices");
       button.setAttribute("data-user-id", user.id);
       button.setAttribute("aria-expanded", String(isExpanded));
-      button.setAttribute("aria-controls", detailId);
+      if (isExpanded) {
+        button.setAttribute("aria-controls", detailId);
+      }
       cell.append(button);
       if (isExpanded) {
         const detailRow = body.insertRow();

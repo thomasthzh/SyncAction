@@ -1170,10 +1170,7 @@ export function createConsoleApp(options) {
     const focusable = [
       ...dialog.querySelectorAll("button, input, select, textarea, a[href], [tabindex]"),
     ].filter(
-      (element) =>
-        isFocusableElement(element) &&
-        (!("disabled" in element) || element.disabled !== true) &&
-        element.getAttribute("tabindex") !== "-1",
+      (element) => isEnabledFocusableElement(element) && element.getAttribute("tabindex") !== "-1",
     );
     if (focusable.length === 0) {
       event.preventDefault();
@@ -1185,8 +1182,8 @@ export function createConsoleApp(options) {
     const first = focusable[0];
     const last = focusable.at(-1);
     const active = documentObject.activeElement;
-    const activeInsideDialog = isElement(active) && active !== dialog && dialog.contains(active);
-    if (!activeInsideDialog) {
+    const activeIndex = isFocusableElement(active) ? focusable.indexOf(active) : -1;
+    if (activeIndex === -1) {
       event.preventDefault();
       const destination = event.shiftKey ? last : first;
       if (isFocusableElement(destination)) {
@@ -1194,7 +1191,10 @@ export function createConsoleApp(options) {
       }
       return;
     }
-    if ((!event.shiftKey && active === last) || (event.shiftKey && active === first)) {
+    if (
+      (!event.shiftKey && activeIndex === focusable.length - 1) ||
+      (event.shiftKey && activeIndex === 0)
+    ) {
       event.preventDefault();
       const destination = event.shiftKey ? last : first;
       if (isFocusableElement(destination)) {
@@ -1394,8 +1394,13 @@ export function createConsoleApp(options) {
     if (
       liveRegions === null ||
       !liveRegions.root.isConnected ||
-      liveRegions.root.parentNode !== root
+      liveRegions.root.parentNode !== root ||
+      !liveRegions.alert.isConnected ||
+      liveRegions.alert.parentNode !== liveRegions.root ||
+      !liveRegions.status.isConnected ||
+      liveRegions.status.parentNode !== liveRegions.root
     ) {
+      liveRegions?.root.remove();
       const regionHost = node("div", "sr-only");
       regionHost.setAttribute("data-region", "live-regions");
       const alertRegion = node("div", "");
@@ -1410,9 +1415,12 @@ export function createConsoleApp(options) {
       statusRegion.setAttribute("aria-atomic", "true");
       regionHost.append(alertRegion, statusRegion);
       liveRegions = { root: regionHost, alert: alertRegion, status: statusRegion };
+      lastAlertMessage = "";
+      lastStatusMessage = "";
       root.append(regionHost);
     }
     if (viewHost === null || !viewHost.isConnected || viewHost.parentNode !== root) {
+      viewHost?.remove();
       viewHost = node("div", "console-view-host");
       root.append(viewHost);
     }
@@ -1424,7 +1432,13 @@ export function createConsoleApp(options) {
     if (
       consoleShell !== null &&
       consoleShell.shell.isConnected &&
-      consoleShell.shell.parentNode === host
+      consoleShell.shell.parentNode === host &&
+      consoleShell.sidebar.parentNode === consoleShell.shell &&
+      consoleShell.main.parentNode === consoleShell.shell &&
+      consoleShell.drawerSlot.parentNode === consoleShell.shell &&
+      consoleShell.header.parentNode === consoleShell.main &&
+      consoleShell.banners.parentNode === consoleShell.main &&
+      consoleShell.content.parentNode === consoleShell.main
     ) {
       return consoleShell;
     }
@@ -1454,14 +1468,16 @@ export function createConsoleApp(options) {
     const statusParts = [state.notice, state.refreshWarning].filter(
       (part) => typeof part === "string" && part !== "",
     );
-    const statusMessage = statusParts.join("；");
-    if (statusMessage !== lastStatusMessage) {
-      regions.status.textContent = statusMessage;
-      lastStatusMessage = statusMessage;
-      pendingFilterAnnouncement = null;
-    } else if (pendingFilterAnnouncement !== null) {
-      regions.status.textContent = pendingFilterAnnouncement;
-      pendingFilterAnnouncement = null;
+    const baseStatusMessage = statusParts.join("；");
+    const filterAnnouncement = pendingFilterAnnouncement;
+    pendingFilterAnnouncement = null;
+    if (baseStatusMessage !== lastStatusMessage || filterAnnouncement !== null) {
+      const combinedParts = [...statusParts];
+      if (filterAnnouncement !== null) {
+        combinedParts.push(filterAnnouncement);
+      }
+      regions.status.textContent = combinedParts.join("；");
+      lastStatusMessage = baseStatusMessage;
     }
   }
 
@@ -1507,74 +1523,92 @@ export function createConsoleApp(options) {
       return;
     }
     const shell = ensureConsoleShell();
-    shell.sidebar.replaceChildren(renderSidebarContent());
-    shell.header.replaceChildren(renderHeaderContent());
-    const bannerNodes = [];
-    if (state.error !== null) {
-      const error = messageBanner(state.error, "danger");
-      error.setAttribute("data-region", "mutation-error");
-      bannerNodes.push(error);
-    }
-    if (state.notice !== null) {
-      const notice = messageBanner(state.notice, "success");
-      notice.setAttribute("data-region", "mutation-notice");
-      bannerNodes.push(notice);
-    }
-    if (state.refreshWarning !== null) {
-      const warning = messageBanner(state.refreshWarning, "warning");
-      warning.setAttribute("data-region", "refresh-warning");
-      warning.setAttribute("role", "status");
-      warning.setAttribute("aria-live", "off");
-      bannerNodes.push(warning);
-    }
-    shell.banners.replaceChildren(...bannerNodes);
-    const contentFragment = documentObject.createDocumentFragment();
-    if (state.currentView === "overview") {
-      contentFragment.append(renderOverview());
-      if (state.principal?.linkedUserId === null) contentFragment.append(renderLinkedUserBinding());
-    } else if (state.currentView === "approvals") {
-      const heading = sectionHeading("用户审批", "优先处理待审批账号");
-      const headingTitle = heading.querySelector("h2");
-      if (headingTitle !== null) {
-        headingTitle.setAttribute("data-heading", "approvals");
-        headingTitle.tabIndex = -1;
-      }
-      contentFragment.append(heading);
-      contentFragment.append(renderPendingUsers());
-    } else if (state.currentView === "activation-keys") {
-      contentFragment.append(renderActivationKeys());
-    } else if (state.currentView === "rooms") {
-      contentFragment.append(renderRoomManagement());
-    } else if (state.currentView === "users") {
-      contentFragment.append(renderUsersAndDevices());
-    } else if (state.currentView === "audit") {
-      contentFragment.append(renderAudit());
-    } else {
-      contentFragment.append(renderDiagnostics());
-    }
-    shell.content.replaceChildren(contentFragment);
-    if (state.drawer !== null) {
-      shell.drawerSlot.replaceChildren(renderDrawer(state.drawer));
-    } else {
+    if (state.drawer === null) {
       shell.drawerSlot.replaceChildren();
+      setRegionInert(shell.sidebar, false);
+      setRegionInert(shell.main, false);
     }
-    const drawerOpen = state.drawer !== null;
-    setRegionInert(shell.sidebar, drawerOpen);
-    setRegionInert(shell.main, drawerOpen);
-    if (state.pendingActions.has("refresh-data")) {
-      for (const button of root.querySelectorAll(
-        'form[data-form="activation-grant"] button[type="submit"], [data-action="approve-user"], [data-action="revoke-activation-grant"], [data-action="confirm-linked-user"], [data-action="confirm-room-action"], [data-action="logout"]',
-      )) {
-        if (isButton(button)) {
-          button.disabled = true;
-          button.title = "数据正在刷新，请完成后再操作";
+    try {
+      shell.sidebar.replaceChildren(renderSidebarContent());
+      shell.header.replaceChildren(renderHeaderContent());
+      const bannerNodes = [];
+      if (state.error !== null) {
+        const error = messageBanner(state.error, "danger");
+        error.setAttribute("data-region", "mutation-error");
+        bannerNodes.push(error);
+      }
+      if (state.notice !== null) {
+        const notice = messageBanner(state.notice, "success");
+        notice.setAttribute("data-region", "mutation-notice");
+        bannerNodes.push(notice);
+      }
+      if (state.refreshWarning !== null) {
+        const warning = messageBanner(state.refreshWarning, "warning");
+        warning.setAttribute("data-region", "refresh-warning");
+        warning.setAttribute("role", "status");
+        warning.setAttribute("aria-live", "off");
+        bannerNodes.push(warning);
+      }
+      shell.banners.replaceChildren(...bannerNodes);
+      const contentFragment = documentObject.createDocumentFragment();
+      if (state.currentView === "overview") {
+        contentFragment.append(renderOverview());
+        if (state.principal?.linkedUserId === null)
+          contentFragment.append(renderLinkedUserBinding());
+      } else if (state.currentView === "approvals") {
+        const heading = sectionHeading("用户审批", "优先处理待审批账号");
+        const headingTitle = heading.querySelector("h2");
+        if (headingTitle !== null) {
+          headingTitle.setAttribute("data-heading", "approvals");
+          headingTitle.tabIndex = -1;
+        }
+        contentFragment.append(heading);
+        contentFragment.append(renderPendingUsers());
+      } else if (state.currentView === "activation-keys") {
+        contentFragment.append(renderActivationKeys());
+      } else if (state.currentView === "rooms") {
+        contentFragment.append(renderRoomManagement());
+      } else if (state.currentView === "users") {
+        contentFragment.append(renderUsersAndDevices());
+      } else if (state.currentView === "audit") {
+        contentFragment.append(renderAudit());
+      } else {
+        contentFragment.append(renderDiagnostics());
+      }
+      shell.content.replaceChildren(contentFragment);
+      if (state.drawer !== null) {
+        shell.drawerSlot.replaceChildren(renderDrawer(state.drawer));
+      } else {
+        shell.drawerSlot.replaceChildren();
+      }
+      const hasRenderedDrawer =
+        state.drawer !== null && shell.drawerSlot.querySelector('[data-region="drawer"]') !== null;
+      setRegionInert(shell.sidebar, hasRenderedDrawer);
+      setRegionInert(shell.main, hasRenderedDrawer);
+      if (state.pendingActions.has("refresh-data")) {
+        for (const button of root.querySelectorAll(
+          'form[data-form="activation-grant"] button[type="submit"], [data-action="approve-user"], [data-action="revoke-activation-grant"], [data-action="confirm-linked-user"], [data-action="confirm-room-action"], [data-action="logout"]',
+        )) {
+          if (isButton(button)) {
+            button.disabled = true;
+            button.title = "数据正在刷新，请完成后再操作";
+          }
         }
       }
+      const nav = shell.sidebar.querySelector("nav");
+      if (nav !== null) nav.scrollLeft = retainedNavScroll;
+      syncLiveRegions();
+      restoreFocusAfterRender(retainedFocus);
+    } catch (error) {
+      const hasRenderedDrawer =
+        state.drawer !== null && shell.drawerSlot.querySelector('[data-region="drawer"]') !== null;
+      if (!hasRenderedDrawer) {
+        shell.drawerSlot.replaceChildren();
+        setRegionInert(shell.sidebar, false);
+        setRegionInert(shell.main, false);
+      }
+      throw error;
     }
-    const nav = shell.sidebar.querySelector("nav");
-    if (nav !== null) nav.scrollLeft = retainedNavScroll;
-    syncLiveRegions();
-    restoreFocusAfterRender(retainedFocus);
   }
 
   /** @param {unknown} value */
@@ -1628,14 +1662,26 @@ export function createConsoleApp(options) {
   }
 
   /**
+   * @param {unknown} candidate
+   * @returns {boolean}
+   */
+  function tryFocusElement(candidate) {
+    if (!isEnabledFocusableElement(candidate)) {
+      return false;
+    }
+    candidate.focus();
+    return documentObject.activeElement === candidate;
+  }
+
+  /**
    * @param {string[]} selectors
    */
   function focusFirstMatch(selectors) {
     for (const selector of selectors) {
-      const candidate = root.querySelector(selector);
-      if (isEnabledFocusableElement(candidate)) {
-        candidate.focus();
-        return true;
+      for (const candidate of root.querySelectorAll(selector)) {
+        if (tryFocusElement(candidate)) {
+          return true;
+        }
       }
     }
     return false;
@@ -1670,8 +1716,7 @@ export function createConsoleApp(options) {
     if (intent === "drawer-return") {
       const returned = findFocusToken(state.drawerReturnFocus);
       state.drawerReturnFocus = null;
-      if (returned !== null) {
-        returned.focus();
+      if (tryFocusElement(returned)) {
         return;
       }
       focusFirstMatch(['[data-action="open-room"]', '[data-heading="main"]', "[data-heading]"]);
@@ -1680,16 +1725,21 @@ export function createConsoleApp(options) {
     if (intent === "approvals-next") {
       const preferredId = preferredPendingUserId;
       preferredPendingUserId = null;
-      const selectors = [];
       if (preferredId !== null) {
-        selectors.push(`[data-action="approve-user"][data-user-id="${preferredId}"]`);
+        for (const candidate of root.querySelectorAll('[data-action="approve-user"]')) {
+          if (
+            candidate.getAttribute("data-user-id") === preferredId &&
+            tryFocusElement(candidate)
+          ) {
+            return;
+          }
+        }
       }
-      selectors.push(
+      focusFirstMatch([
         '[data-action="approve-user"]',
         '[data-heading="approvals"]',
         '[data-heading="main"]',
-      );
-      focusFirstMatch(selectors);
+      ]);
       return;
     }
     if (intent === "binding-confirmation") {
@@ -1723,8 +1773,7 @@ export function createConsoleApp(options) {
       return;
     }
     const restored = findFocusToken(retainedFocus);
-    if (restored !== null) {
-      restored.focus();
+    if (tryFocusElement(restored)) {
       return;
     }
     if (retainedFocus !== null) {
@@ -2188,7 +2237,13 @@ function isFocusableElement(value) {
  * @returns {value is HTMLElement}
  */
 function isEnabledFocusableElement(value) {
-  return isFocusableElement(value) && (!("disabled" in value) || value.disabled !== true);
+  if (!isFocusableElement(value) || !value.isConnected) {
+    return false;
+  }
+  if ("disabled" in value && value.disabled === true) {
+    return false;
+  }
+  return value.closest("[hidden], [inert]") === null;
 }
 
 /**
