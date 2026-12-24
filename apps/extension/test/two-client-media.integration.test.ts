@@ -1,5 +1,9 @@
 import { createDatabase, migrateToLatest, type Database } from "@syncaction/database";
-import { AccountService, createAccessTokenCodec } from "@syncaction/identity";
+import {
+  AccountService,
+  createAccessTokenCodec,
+  IdentityRevocationEventBus,
+} from "@syncaction/identity";
 import {
   MediaTargetSchema,
   RoomSnapshotMessageSchema,
@@ -685,6 +689,7 @@ async function startServer(): Promise<void> {
     db,
     accounts,
     rooms,
+    revocationEvents: new IdentityRevocationEventBus(),
     sequencer,
     annotationHmacKey: new Uint8Array(32).fill(23),
     presence,

@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { createDatabase, migrateToLatest } from "@syncaction/database";
-import { AccountService, AdminService, createAccessTokenCodec } from "@syncaction/identity";
+import {
+  AccountService,
+  AdminService,
+  createAccessTokenCodec,
+  IdentityRevocationEventBus,
+} from "@syncaction/identity";
 import type {
   ClientOperationEnvelope,
   OperationAck,
@@ -68,12 +73,14 @@ beforeAll(async () => {
     db,
     totpEncryptionKey: new Uint8Array(32).fill(29),
     now: () => now,
+    revocationEvents: new IdentityRevocationEventBus(),
   });
   rooms = new RoomService({ db, now: () => now });
   app = await buildPublicApp({
     db,
     accounts,
     rooms,
+    revocationEvents: new IdentityRevocationEventBus(),
     sequencer: new RoomSequencer({ db, now: () => now }),
     annotationHmacKey: new Uint8Array(32).fill(23),
     operationRateLimitMax: 100,

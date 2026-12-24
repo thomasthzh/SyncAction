@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { createDatabase, migrateToLatest } from "@syncaction/database";
-import { AccountService, createAccessTokenCodec } from "@syncaction/identity";
+import {
+  AccountService,
+  createAccessTokenCodec,
+  IdentityRevocationEventBus,
+} from "@syncaction/identity";
 import {
   RoomSnapshotMessageSchema,
   type ClientOperationEnvelope,
@@ -156,6 +160,7 @@ beforeAll(async () => {
     db,
     accounts,
     rooms,
+    revocationEvents: new IdentityRevocationEventBus(),
     sequencer,
     annotationHmacKey: new Uint8Array(32).fill(23),
     presence,

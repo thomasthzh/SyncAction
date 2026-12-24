@@ -5,6 +5,9 @@ import {
   AdminService,
   createAccessTokenCodec,
   IdentityRevocationEventBus,
+  PostgresIdentityRevocationPublisher,
+  PostgresIdentityRevocationRelay,
+  type IdentityRevocationEvent,
 } from "@syncaction/identity";
 import {
   AnnotationAckSchema,
@@ -100,7 +103,7 @@ import type { FastifyInstance } from "fastify";
 import { io, type Socket } from "socket.io-client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildPublicApp } from "../src/app.js";
-import { SYNC_SOCKET_CONNECTION_OPTIONS } from "../src/sync-socket.js";
+import { attachSyncSocket, SYNC_SOCKET_CONNECTION_OPTIONS } from "../src/sync-socket.js";
 
 const connectionString = process.env.TEST_DATABASE_URL;
 if (connectionString === undefined) {
@@ -1589,6 +1592,7 @@ describe("authenticated room socket transport", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer,
       annotationHmacKey,
       now: () => now,
@@ -1642,6 +1646,7 @@ describe("authenticated room socket transport", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer,
       annotationHmacKey,
       now: () => now,
@@ -2381,6 +2386,7 @@ describe("authenticated room socket transport", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer: new RoomSequencer({ db, now: () => now }),
       annotationHmacKey,
       now: () => now,
@@ -2955,6 +2961,7 @@ describe("authenticated room socket transport", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer: limitedSequencer,
       annotationHmacKey,
       now: () => now,
@@ -3150,6 +3157,7 @@ describe("authenticated room socket transport", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer: new RoomSequencer({ db, now: () => now }),
       annotationHmacKey,
       now: () => now,
@@ -3774,6 +3782,7 @@ describe("authenticated room socket transport", () => {
       rooms: raceRooms,
       notifications: raceNotifications,
       productEvents: raceEvents,
+      revocationEvents: new IdentityRevocationEventBus(),
       sequencer: blockingSequencer,
       annotationHmacKey,
       now: () => now,
@@ -3817,7 +3826,10 @@ describe("authenticated room socket transport", () => {
       expect(deleteResponse.statusCode).toBe(204);
 
       barrier.release();
-      await memberSyncPromise;
+      await expect(memberSyncPromise).resolves.toMatchObject({
+        type: "sync.error",
+        code: "ROOM_NOT_FOUND",
+      });
       await settleSocketDelivery();
 
       const leakedOps: CommittedOperation[] = [];
@@ -3835,6 +3847,266 @@ describe("authenticated room socket transport", () => {
       memberSocket.disconnect();
       await raceApp.close();
     }
+  });
+
+  it("delivers account revocation across independent server instances via Postgres outbox and LISTEN/NOTIFY", async () => {
+    const owner = await createActiveSession("cross-proc-owner");
+    const target = await createActiveSession("cross-proc-target");
+    const targetSecondDevice = await accounts.login({
+      username: target.username,
+      password: "correct horse battery",
+      deviceId: randomUUID(),
+    });
+    const room = await createSharedRoom(owner, target);
+
+    const publisher = new PostgresIdentityRevocationPublisher();
+    const outboxAdmin = new AdminService({
+      db,
+      totpEncryptionKey: new Uint8Array(32).fill(11),
+      now: () => now,
+      revocationEvents: publisher,
+    });
+    const admin = await outboxAdmin.bootstrap({
+      username: "CrossProcAdmin",
+      password: "administrator horse battery",
+      totpSecret: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+    });
+    const relayA = new PostgresIdentityRevocationRelay({
+      db,
+      connectionString,
+      pollIntervalMs: 5_000,
+    });
+    const relayB = new PostgresIdentityRevocationRelay({
+      db,
+      connectionString,
+      pollIntervalMs: 5_000,
+    });
+    await Promise.all([relayA.start(), relayB.start()]);
+
+    const replicaA = await buildPublicApp({
+      db,
+      accounts,
+      rooms,
+      revocationEvents: relayA,
+      sequencer: new RoomSequencer({ db, now: () => now }),
+      annotationHmacKey,
+      now: () => now,
+      logger: false,
+    });
+    const replicaB = await buildPublicApp({
+      db,
+      accounts,
+      rooms,
+      revocationEvents: relayB,
+      sequencer: new RoomSequencer({ db, now: () => now }),
+      annotationHmacKey,
+      now: () => now,
+      logger: false,
+    });
+    await Promise.all([
+      replicaA.listen({ host: "127.0.0.1", port: 0 }),
+      replicaB.listen({ host: "127.0.0.1", port: 0 }),
+    ]);
+    const addressA = replicaA.server.address();
+    const addressB = replicaB.server.address();
+    if (
+      addressA === null ||
+      typeof addressA === "string" ||
+      addressB === null ||
+      typeof addressB === "string"
+    ) {
+      throw new Error("expected ephemeral TCP addresses");
+    }
+
+    const socketA = createSocket(target.accessToken, `http://127.0.0.1:${addressA.port}`, 2);
+    const socketB = createSocket(
+      targetSecondDevice.accessToken,
+      `http://127.0.0.1:${addressB.port}`,
+      2,
+    );
+    try {
+      await Promise.all([connect(socketA), connect(socketB)]);
+      await Promise.all([
+        socketA.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+        socketB.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      ]);
+
+      const disconnectedA = new Promise<string>((resolve) => socketA.once("disconnect", resolve));
+      const disconnectedB = new Promise<string>((resolve) => socketB.once("disconnect", resolve));
+
+      await outboxAdmin.suspendUser({ administratorId: admin.id, userId: target.userId });
+
+      await expect(
+        Promise.race([
+          Promise.all([disconnectedA, disconnectedB]),
+          new Promise<never>((_resolve, reject) => {
+            setTimeout(
+              () => reject(new Error("timed out waiting for cross-instance disconnect")),
+              5_000,
+            );
+          }),
+        ]),
+      ).resolves.toEqual(["io server disconnect", "io server disconnect"]);
+    } finally {
+      socketA.disconnect();
+      socketB.disconnect();
+      await Promise.all([replicaA.close(), replicaB.close()]);
+      await Promise.all([relayA.close(), relayB.close()]);
+    }
+  });
+
+  it("ignores replayed or out-of-order revocation events for newer authorization versions", async () => {
+    const owner = await createActiveSession("replay-owner");
+    const target = await createActiveSession("replay-target");
+    const room = await createSharedRoom(owner, target);
+
+    const capturedEvents: IdentityRevocationEvent[] = [];
+    const unsubscribeCapture = revocationEvents.subscribe((event) => {
+      capturedEvents.push(event);
+    });
+
+    const admin = await administrators.bootstrap({
+      username: "ReplayAdmin",
+      password: "administrator horse battery",
+      totpSecret: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+    });
+
+    const oldSocket = createSocket(target.accessToken, baseUrl, 2);
+    let newSocket: Socket<ServerToClientEvents, ClientToServerEvents> | undefined;
+    try {
+      await connect(oldSocket);
+      await oldSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+      const oldDisconnected = new Promise<string>((resolve) =>
+        oldSocket.once("disconnect", resolve),
+      );
+      await administrators.revokeAllUserSessions({
+        administratorId: admin.id,
+        userId: target.userId,
+      });
+      expect(await oldDisconnected).toBe("io server disconnect");
+
+      const revokeEvent = capturedEvents.find(
+        (event) => event.type === "USER_SESSIONS_REVOKED" && event.userId === target.userId,
+      );
+      expect(revokeEvent).toBeDefined();
+      expect(revokeEvent?.authorizationVersion).toBeGreaterThanOrEqual(1);
+
+      const freshSession = await accounts.login({
+        username: target.username,
+        password: "correct horse battery",
+        deviceId: target.deviceId,
+      });
+
+      newSocket = createSocket(freshSession.accessToken, baseUrl, 2);
+      await connect(newSocket);
+      await newSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+      // Replay with the same eventId AND with a new eventId (simulating out-of-order retry)
+      revocationEvents.publish(revokeEvent!);
+      revocationEvents.publish({
+        ...revokeEvent!,
+        eventId: randomUUID(),
+      });
+      await settleSocketDelivery();
+
+      expect(newSocket.connected).toBe(true);
+    } finally {
+      unsubscribeCapture();
+      oldSocket.disconnect();
+      newSocket?.disconnect();
+    }
+  });
+
+  it("force-disconnects a socket fail-closed when channel leave fails during room eviction", async () => {
+    const owner = await createActiveSession("failclosed-owner");
+    const member = await createActiveSession("failclosed-member");
+    const room = await createSharedRoom(owner, member);
+
+    const failFastify = (await import("fastify")).default({ logger: false });
+    const presence = new RoomPresenceService({ db, now: () => now });
+    const {
+      AnnotationPageKeyDeriver,
+      AnnotationService,
+      DanmakuService,
+      DocumentAuthorizationService,
+      RoomMediaGroupService,
+      RoomPointerService,
+      StrokePreviewService,
+    } = await import("@syncaction/sync");
+    const documentAuthorization = new DocumentAuthorizationService({ db, presence });
+    const failRevocationBus = new IdentityRevocationEventBus();
+    const failProductBus = new RoomProductEventBus();
+    const attached = attachSyncSocket(failFastify, {
+      accounts,
+      sequencer,
+      presence,
+      pointers: new RoomPointerService({ authorization: presence }),
+      media: new RoomMediaGroupService({ authorization: documentAuthorization }),
+      annotations: new AnnotationService({
+        db,
+        authorization: documentAuthorization,
+        pageKeys: new AnnotationPageKeyDeriver(annotationHmacKey),
+      }),
+      danmaku: new DanmakuService({ authorization: documentAuthorization }),
+      previews: new StrokePreviewService({ authorization: documentAuthorization }),
+      productEvents: failProductBus,
+      revocationEvents: failRevocationBus,
+      isPublicRoom: async () => false,
+    });
+    await failFastify.listen({ host: "127.0.0.1", port: 0 });
+    const address = failFastify.server.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("expected ephemeral TCP address");
+    }
+
+    const memberSocket = createSocket(member.accessToken, `http://127.0.0.1:${address.port}`, 2);
+    try {
+      await connect(memberSocket);
+      await memberSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+      // Inject a failing leave() on the server-side socket to simulate an async adapter error
+      const ioServer = (failFastify as unknown as { io?: unknown }).io;
+      expect(ioServer).toBeUndefined();
+      // Force failure via presence.removeSocket throwing during Phase 2 cleanup
+      const originalRemoveSocket = presence.removeSocket.bind(presence);
+      presence.removeSocket = () => {
+        presence.removeSocket = originalRemoveSocket;
+        throw new Error("simulated adapter/cleanup failure");
+      };
+
+      const disconnected = new Promise<string>((resolve) =>
+        memberSocket.once("disconnect", resolve),
+      );
+      await attached.evictRoomSockets(room.id, member.userId);
+      expect(await disconnected).toBe("io server disconnect");
+    } finally {
+      memberSocket.disconnect();
+      await failFastify.close();
+    }
+  });
+
+  it("rejects startup when revocationEvents is omitted on AdminService or buildPublicApp", async () => {
+    expect(
+      () =>
+        new AdminService({
+          db,
+          totpEncryptionKey: new Uint8Array(32).fill(11),
+          revocationEvents: undefined as unknown as IdentityRevocationEventBus,
+        }),
+    ).toThrow();
+
+    await expect(
+      buildPublicApp({
+        db,
+        accounts,
+        rooms,
+        sequencer,
+        annotationHmacKey,
+        revocationEvents: undefined as unknown as IdentityRevocationEventBus,
+        logger: false,
+      }),
+    ).rejects.toThrow(/revocationEvents/u);
   });
 });
 

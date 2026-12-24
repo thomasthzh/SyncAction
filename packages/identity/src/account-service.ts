@@ -53,6 +53,8 @@ export interface AuthenticatedPrincipal {
   userId: string;
   deviceId: string;
   sessionId: string;
+  tokenFamilyId: string;
+  authorizationVersion: number;
   account: PublicAccount;
 }
 
@@ -607,12 +609,14 @@ export class AccountService {
         "deviceSessions.userId",
         "deviceSessions.deviceId",
         "deviceSessions.id as sessionId",
+        "deviceSessions.tokenFamilyId",
         "deviceSessions.expiresAt",
         "deviceSessions.revokedAt",
         "users.username",
         "users.displayName",
         "users.status",
         "users.passwordResetRequired",
+        "users.authorizationVersion",
         "users.createdAt",
       ])
       .where("deviceSessions.id", "=", principal.sessionId)
@@ -633,6 +637,8 @@ export class AccountService {
       userId: result.userId,
       deviceId: result.deviceId,
       sessionId: result.sessionId,
+      tokenFamilyId: result.tokenFamilyId,
+      authorizationVersion: result.authorizationVersion,
       account: {
         id: result.userId,
         username: result.username,

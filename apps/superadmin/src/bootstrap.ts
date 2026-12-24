@@ -1,5 +1,5 @@
 import { createDatabase, migrateToLatest } from "@syncaction/database";
-import { AdminService } from "@syncaction/identity";
+import { AdminService, PostgresIdentityRevocationPublisher } from "@syncaction/identity";
 import { parseAdminBootstrapConfig } from "./bootstrap-config.js";
 
 const config = parseAdminBootstrapConfig(process.env);
@@ -10,6 +10,7 @@ try {
   const administrators = new AdminService({
     db,
     totpEncryptionKey: config.totpEncryptionKey,
+    revocationEvents: new PostgresIdentityRevocationPublisher(),
   });
   const administrator = await administrators.bootstrap({
     username: config.username,

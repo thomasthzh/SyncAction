@@ -5,10 +5,7 @@ import type { PublicAccount } from "./account-service.js";
 import { IdentityError } from "./errors.js";
 import { hashPassword, verifyPassword } from "./passwords.js";
 import { parseDeviceId, parsePassword, parseUsername } from "./policy.js";
-import {
-  NULL_IDENTITY_REVOCATION_EVENT_SINK,
-  type IdentityRevocationEventSink,
-} from "./revocation-events.js";
+import type { IdentityRevocationEvent, IdentityRevocationEventSink } from "./revocation-events.js";
 import { createOpaqueToken, hashOpaqueToken } from "./tokens.js";
 import { createTotpEnrollmentUri, openTotpSecret, sealTotpSecret, verifyTotp } from "./totp.js";
 
@@ -18,7 +15,7 @@ export interface AdminServiceOptions {
   db: IdentityDatabase;
   totpEncryptionKey: Uint8Array;
   now?: () => Date;
-  revocationEvents?: IdentityRevocationEventSink;
+  revocationEvents: IdentityRevocationEventSink;
 }
 
 export interface BootstrapAdministratorInput {
@@ -139,10 +136,17 @@ export class AdminService {
     if (options.totpEncryptionKey.byteLength !== 32) {
       throw new IdentityError("INVALID_INPUT");
     }
+    if (
+      options.revocationEvents === undefined ||
+      options.revocationEvents === null ||
+      typeof options.revocationEvents.publish !== "function"
+    ) {
+      throw new IdentityError("INVALID_INPUT");
+    }
     this.#db = options.db;
     this.#totpEncryptionKey = options.totpEncryptionKey.slice();
     this.#now = options.now ?? (() => new Date());
-    this.#revocationEvents = options.revocationEvents ?? NULL_IDENTITY_REVOCATION_EVENT_SINK;
+    this.#revocationEvents = options.revocationEvents;
     this.#dummyPasswordHash = hashPassword(randomUUID());
   }
 
@@ -623,62 +627,84 @@ export class AdminService {
     const administratorId = parseDeviceId(input.administratorId);
     const userId = parseDeviceId(input.userId);
     const revokedAt = this.#now();
-    const affectedCount = await this.#db.transaction().execute(async (transaction) => {
-      const administrator = await transaction
-        .selectFrom("administrators")
-        .select("id")
-        .where("id", "=", administratorId)
-        .executeTakeFirst();
-      if (administrator === undefined) {
-        throw new IdentityError("ADMIN_SESSION_INVALID");
-      }
-      const user = await transaction
-        .selectFrom("users")
-        .select("id")
-        .where("id", "=", userId)
-        .executeTakeFirst();
-      if (user === undefined) {
-        throw new IdentityError("INVALID_ACCOUNT_TRANSITION");
-      }
-      let update = transaction
-        .updateTable("deviceSessions")
-        .set({
-          revokedAt,
-          updatedAt: revokedAt,
-        })
-        .where("userId", "=", user.id)
-        .where("revokedAt", "is", null);
-      if (deviceId !== undefined) {
-        update = update.where("deviceId", "=", deviceId);
-      }
-      const result = await update.executeTakeFirst();
-      const updatedRows = Number(result.numUpdatedRows);
-      await transaction
-        .insertInto("auditEvents")
-        .values({
-          actorUserId: null,
-          actorAdministratorId: administrator.id,
-          eventType:
-            deviceId === undefined ? "user.sessions.revoked" : "user.device_sessions.revoked",
-          targetType: "user",
-          targetId: user.id,
-          details:
-            deviceId === undefined
-              ? { affectedCount: updatedRows }
-              : {
-                  affectedCount: updatedRows,
-                  deviceId,
-                },
-          createdAt: revokedAt,
-        })
-        .execute();
-      return updatedRows;
-    });
-    this.#revocationEvents.publish({
-      type: "USER_SESSIONS_REVOKED",
-      userId,
-      ...(deviceId === undefined ? {} : { deviceId }),
-    });
+    const { affectedCount, revocationEvent } = await this.#db
+      .transaction()
+      .execute(async (transaction) => {
+        const administrator = await transaction
+          .selectFrom("administrators")
+          .select("id")
+          .where("id", "=", administratorId)
+          .executeTakeFirst();
+        if (administrator === undefined) {
+          throw new IdentityError("ADMIN_SESSION_INVALID");
+        }
+        const user = await transaction
+          .selectFrom("users")
+          .select(["id"])
+          .where("id", "=", userId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (user === undefined) {
+          throw new IdentityError("INVALID_ACCOUNT_TRANSITION");
+        }
+        const updatedUser = await transaction
+          .updateTable("users")
+          .set({
+            authorizationVersion: sql<number>`authorization_version + 1`,
+            updatedAt: revokedAt,
+          })
+          .where("id", "=", user.id)
+          .returning(["authorizationVersion"])
+          .executeTakeFirstOrThrow();
+        let update = transaction
+          .updateTable("deviceSessions")
+          .set({
+            revokedAt,
+            updatedAt: revokedAt,
+          })
+          .where("userId", "=", user.id)
+          .where("revokedAt", "is", null);
+        if (deviceId !== undefined) {
+          update = update.where("deviceId", "=", deviceId);
+        }
+        const revokedSessions = await update.returning(["tokenFamilyId"]).execute();
+        const updatedRows = revokedSessions.length;
+        const distinctFamilies = [
+          ...new Set(revokedSessions.map((session) => session.tokenFamilyId)),
+        ];
+        const event: IdentityRevocationEvent = {
+          eventId: randomUUID(),
+          type: "USER_SESSIONS_REVOKED",
+          userId: user.id,
+          authorizationVersion: updatedUser.authorizationVersion,
+          occurredAt: revokedAt.toISOString(),
+          ...(deviceId === undefined ? {} : { deviceId }),
+          ...(distinctFamilies.length === 1 ? { tokenFamilyId: distinctFamilies[0] } : {}),
+          ...(distinctFamilies.length > 0 ? { tokenFamilyIds: distinctFamilies } : {}),
+        };
+        await this.#revocationEvents.publishInTransaction?.(transaction, event);
+        await transaction
+          .insertInto("auditEvents")
+          .values({
+            actorUserId: null,
+            actorAdministratorId: administrator.id,
+            eventType:
+              deviceId === undefined ? "user.sessions.revoked" : "user.device_sessions.revoked",
+            targetType: "user",
+            targetId: user.id,
+            details:
+              deviceId === undefined
+                ? { affectedCount: updatedRows }
+                : {
+                    affectedCount: updatedRows,
+                    deviceId,
+                  },
+            createdAt: revokedAt,
+          })
+          .execute();
+        return { affectedCount: updatedRows, revocationEvent: event };
+      });
+    await this.#revocationEvents.publish(revocationEvent);
     return affectedCount;
   }
 
@@ -692,73 +718,95 @@ export class AdminService {
     const administratorId = parseDeviceId(input.administratorId);
     const userId = parseDeviceId(input.userId);
     const changedAt = this.#now();
-    const updated = await this.#db.transaction().execute(async (transaction) => {
-      const administrator = await transaction
-        .selectFrom("administrators")
-        .select("id")
-        .where("id", "=", administratorId)
-        .executeTakeFirst();
-      if (administrator === undefined) {
-        throw new IdentityError("ADMIN_SESSION_INVALID");
-      }
-      const user = await transaction
-        .selectFrom("users")
-        .selectAll()
-        .where("id", "=", userId)
-        .forUpdate()
-        .executeTakeFirst();
-      if (user === undefined || !allowedStatuses.includes(user.status)) {
-        throw new IdentityError("INVALID_ACCOUNT_TRANSITION");
-      }
-      const updatedUser = await transaction
-        .updateTable("users")
-        .set({
-          status: newStatus,
-          updatedAt: changedAt,
-        })
-        .where("id", "=", user.id)
-        .returning([
-          "id",
-          "username",
-          "displayName",
-          "status",
-          "passwordResetRequired",
-          "createdAt",
-        ])
-        .executeTakeFirstOrThrow();
-      if (revokeSessions) {
-        await transaction
-          .updateTable("deviceSessions")
+    const { updated, revocationEvent } = await this.#db
+      .transaction()
+      .execute(async (transaction) => {
+        const administrator = await transaction
+          .selectFrom("administrators")
+          .select("id")
+          .where("id", "=", administratorId)
+          .executeTakeFirst();
+        if (administrator === undefined) {
+          throw new IdentityError("ADMIN_SESSION_INVALID");
+        }
+        const user = await transaction
+          .selectFrom("users")
+          .selectAll()
+          .where("id", "=", userId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (user === undefined || !allowedStatuses.includes(user.status)) {
+          throw new IdentityError("INVALID_ACCOUNT_TRANSITION");
+        }
+        const updatedUser = await transaction
+          .updateTable("users")
           .set({
-            revokedAt: changedAt,
+            status: newStatus,
+            ...(revokeSessions
+              ? { authorizationVersion: sql<number>`authorization_version + 1` }
+              : {}),
             updatedAt: changedAt,
           })
-          .where("userId", "=", user.id)
-          .where("revokedAt", "is", null)
+          .where("id", "=", user.id)
+          .returning([
+            "id",
+            "username",
+            "displayName",
+            "status",
+            "passwordResetRequired",
+            "authorizationVersion",
+            "createdAt",
+          ])
+          .executeTakeFirstOrThrow();
+        let event: IdentityRevocationEvent | undefined;
+        if (revokeSessions) {
+          await transaction
+            .updateTable("deviceSessions")
+            .set({
+              revokedAt: changedAt,
+              updatedAt: changedAt,
+            })
+            .where("userId", "=", user.id)
+            .where("revokedAt", "is", null)
+            .execute();
+          event = {
+            eventId: randomUUID(),
+            type: "USER_REVOKED",
+            userId: updatedUser.id,
+            authorizationVersion: updatedUser.authorizationVersion,
+            occurredAt: changedAt.toISOString(),
+          };
+          await this.#revocationEvents.publishInTransaction?.(transaction, event);
+        }
+        await transaction
+          .insertInto("auditEvents")
+          .values({
+            actorUserId: null,
+            actorAdministratorId: administrator.id,
+            eventType,
+            targetType: "user",
+            targetId: user.id,
+            details: {
+              previousStatus: user.status,
+              newStatus,
+            },
+            createdAt: changedAt,
+          })
           .execute();
-      }
-      await transaction
-        .insertInto("auditEvents")
-        .values({
-          actorUserId: null,
-          actorAdministratorId: administrator.id,
-          eventType,
-          targetType: "user",
-          targetId: user.id,
-          details: {
-            previousStatus: user.status,
-            newStatus,
+        return {
+          updated: {
+            id: updatedUser.id,
+            username: updatedUser.username,
+            displayName: updatedUser.displayName,
+            status: updatedUser.status,
+            passwordResetRequired: updatedUser.passwordResetRequired,
+            createdAt: updatedUser.createdAt,
           },
-          createdAt: changedAt,
-        })
-        .execute();
-      return updatedUser;
-    });
-    if (revokeSessions) {
-      this.#revocationEvents.publish({
-        type: "USER_REVOKED",
-        userId: updated.id,
+          revocationEvent: event,
+        };
       });
+    if (revocationEvent !== undefined) {
+      await this.#revocationEvents.publish(revocationEvent);
     }
     return updated;
   }

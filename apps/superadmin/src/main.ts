@@ -1,5 +1,5 @@
 import { createDatabase, migrateToLatest } from "@syncaction/database";
-import { AdminService } from "@syncaction/identity";
+import { AdminService, PostgresIdentityRevocationPublisher } from "@syncaction/identity";
 import { RoomService } from "@syncaction/rooms";
 import { buildAdminApp } from "./app.js";
 import { parseAdminServerConfig } from "./config.js";
@@ -12,6 +12,7 @@ try {
   const administrators = new AdminService({
     db,
     totpEncryptionKey: config.totpEncryptionKey,
+    revocationEvents: new PostgresIdentityRevocationPublisher(),
   });
   await administrators.requireExistingAdministrator();
   const rooms = new RoomService({ db });
