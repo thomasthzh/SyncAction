@@ -34,6 +34,7 @@ import {
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const MAX_FINAL_POINTS = 2_048;
 const MAX_PREVIEW_POINTS = 512;
+const CLICK_SELECTION_THRESHOLD_PX = 6;
 
 export type DrawingTool = "PEN" | "ERASER" | "SELECT";
 export type DrawingRole = "OWNER" | "MEMBER";
@@ -183,6 +184,7 @@ export class DrawingPageRuntime {
   readonly #pointerMoveListener: (event: Event) => void;
   readonly #pointerUpListener: (event: Event) => void;
   readonly #pointerCancelListener: (event: Event) => void;
+  readonly #keyDownListener: (event: Event) => void;
   readonly #repositionListener: () => void;
   #context: CollaborationPageContext;
   #tool: DrawingTool = "PEN";
@@ -193,6 +195,10 @@ export class DrawingPageRuntime {
   #activeSelection: ActiveSelection | null = null;
   #toolbar: HTMLDivElement | null = null;
   #lasso: SVGRectElement | null = null;
+  #previouslyFocused: FocusableElement | null = null;
+  #focusedStrokeId: string | null = null;
+  #statusMessage = "";
+  #keyDownAttached = false;
   #frameHandle: unknown;
   #framePending = false;
   #previewFrameHandle: unknown;
@@ -262,6 +268,7 @@ export class DrawingPageRuntime {
     this.#notice.className = "syncaction-drawing-notice";
     this.#notice.setAttribute("role", "status");
     this.#notice.setAttribute("aria-live", "polite");
+    this.#notice.setAttribute("aria-atomic", "true");
     this.#root.append(this.#svg, this.#notice);
     this.#surface.append(this.#style, this.#root);
 
@@ -278,6 +285,7 @@ export class DrawingPageRuntime {
       this.continueStroke(pointerSample(event as PointerEvent));
     this.#pointerUpListener = (event) => this.endStroke(pointerSample(event as PointerEvent));
     this.#pointerCancelListener = () => this.#cancelGesture();
+    this.#keyDownListener = (event) => this.#handleKeyDown(event as KeyboardEvent);
     this.#repositionListener = () => this.#scheduleReproject();
     this.#surface.addEventListener("pointerdown", this.#pointerDownListener);
     this.#surface.addEventListener("pointermove", this.#pointerMoveListener);
@@ -314,9 +322,7 @@ export class DrawingPageRuntime {
         if (this.#active) {
           this.#exit();
         } else {
-          this.#active = true;
-          this.#mountToolbar();
-          this.#refreshInteraction();
+          this.#activate();
         }
         break;
       case "EXIT":
@@ -326,6 +332,9 @@ export class DrawingPageRuntime {
         this.#tool = action.tool;
         this.#cancelGesture();
         this.#syncToolbar();
+        if (this.#active) {
+          this.#announce(`已切换到${toolLabel(this.#tool)}`);
+        }
         break;
       case "SET_STYLE":
         this.#rgb = AnnotationRgbSchema.parse(action.rgb);
@@ -357,10 +366,13 @@ export class DrawingPageRuntime {
     }
     this.#width = style.width;
     if (state.active) {
-      this.#active = true;
-      this.#mountToolbar();
-      this.#syncToolbar();
-      this.#refreshInteraction();
+      if (!this.#active) {
+        this.#activate();
+      } else {
+        this.#mountToolbar();
+        this.#syncToolbar();
+        this.#refreshInteraction();
+      }
       this.#emitStateReport();
       return;
     }
@@ -474,12 +486,26 @@ export class DrawingPageRuntime {
     }
     const sample = normalizePointerPressure(sampleInput);
     if (this.#activeSelection !== null && this.#activeSelection.pointerId === sample.pointerId) {
-      this.#activeSelection.endX = sample.clientX;
-      this.#activeSelection.endY = sample.clientY;
-      const rectangle = selectionRectangle(this.#activeSelection);
+      const selection = this.#activeSelection;
+      selection.endX = sample.clientX;
+      selection.endY = sample.clientY;
+      const dragDistance = Math.hypot(
+        sample.clientX - selection.startX,
+        sample.clientY - selection.startY,
+      );
+      const rectangle = selectionRectangle(selection);
       this.#activeSelection = null;
       this.#lasso?.remove();
       this.#lasso = null;
+      if (dragDistance <= CLICK_SELECTION_THRESHOLD_PX) {
+        const hit = this.hitTest(sample.clientX, sample.clientY);
+        if (hit !== null) {
+          this.#toggleStrokeSelection(hit.strokeId);
+        } else if (this.#selected.size > 0) {
+          this.clearSelection();
+        }
+        return;
+      }
       this.selectRectangle(rectangle);
       return;
     }
@@ -563,6 +589,9 @@ export class DrawingPageRuntime {
         this.#selected.delete(strokeId);
       }
     });
+    if (this.#focusedStrokeId !== null && !this.#confirmed.has(this.#focusedStrokeId)) {
+      this.#focusedStrokeId = null;
+    }
     this.#renderAll();
   }
 
@@ -611,6 +640,9 @@ export class DrawingPageRuntime {
           this.#confirmed.delete(target.strokeId);
           this.#drafts.delete(target.strokeId);
           this.#selected.delete(target.strokeId);
+          if (this.#focusedStrokeId === target.strokeId) {
+            this.#focusedStrokeId = null;
+          }
           continue;
         }
         if (stroke === undefined) {
@@ -721,8 +753,73 @@ export class DrawingPageRuntime {
         this.#selected.add(stroke.strokeId);
       }
     }
+    if (this.#active) {
+      this.#statusMessage =
+        this.#selected.size > 0 ? `已选中 ${String(this.#selected.size)} 条涂鸦` : "未选中任何涂鸦";
+    }
     this.#renderAll();
     return [...this.#selected];
+  }
+
+  public cycleStroke(direction: 1 | -1): string | null {
+    const strokeIds = [...this.#confirmed.keys()];
+    if (strokeIds.length === 0) {
+      this.#focusedStrokeId = null;
+      this.#syncToolbar();
+      return null;
+    }
+    const currentIndex =
+      this.#focusedStrokeId === null ? -1 : strokeIds.indexOf(this.#focusedStrokeId);
+    const nextIndex =
+      currentIndex === -1
+        ? direction > 0
+          ? 0
+          : strokeIds.length - 1
+        : (currentIndex + direction + strokeIds.length) % strokeIds.length;
+    const nextId = strokeIds[nextIndex]!;
+    this.#focusedStrokeId = nextId;
+    const stroke = this.#confirmed.get(nextId)!;
+    this.#statusMessage = this.#describeFocusedStroke(stroke, nextIndex + 1, strokeIds.length);
+    this.#renderAll();
+    return nextId;
+  }
+
+  public toggleFocusedStrokeSelection(): boolean {
+    if (this.#focusedStrokeId === null || !this.#confirmed.has(this.#focusedStrokeId)) {
+      return false;
+    }
+    return this.#toggleStrokeSelection(this.#focusedStrokeId);
+  }
+
+  public selectAllActionable(): string[] {
+    this.#selected.clear();
+    for (const stroke of this.#confirmed.values()) {
+      if (isActionableStroke(stroke, this.#currentUserId, this.#role)) {
+        this.#selected.add(stroke.strokeId);
+      }
+    }
+    this.#statusMessage =
+      this.#selected.size > 0
+        ? `已全选 ${String(this.#selected.size)} 条可操作涂鸦`
+        : "当前无可操作涂鸦";
+    this.#renderAll();
+    return [...this.#selected];
+  }
+
+  public clearSelection(): void {
+    const activeBefore = this.#getActiveElement();
+    this.#selected.clear();
+    this.#statusMessage = "已清除选择";
+    this.#renderAll();
+    if (
+      activeBefore !== null &&
+      this.#toolbar !== null &&
+      this.#toolbar.contains(activeBefore) &&
+      activeBefore instanceof HTMLButtonElement &&
+      activeBefore.disabled
+    ) {
+      this.#focusToolbar();
+    }
   }
 
   public requestSelectionAction(action: DrawingSelectionAction): void {
@@ -830,6 +927,8 @@ export class DrawingPageRuntime {
     this.#previewTimers.clear();
     this.#previews.clear();
     this.#selected.clear();
+    this.#focusedStrokeId = null;
+    this.#statusMessage = "";
     this.#cancelGesture();
     this.#renderAll();
   }
@@ -839,6 +938,7 @@ export class DrawingPageRuntime {
       return;
     }
     this.#disposed = true;
+    this.#detachKeyDownListener();
     this.#surface.removeEventListener("pointerdown", this.#pointerDownListener);
     this.#surface.removeEventListener("pointermove", this.#pointerMoveListener);
     this.#surface.removeEventListener("pointerup", this.#pointerUpListener);
@@ -882,6 +982,7 @@ export class DrawingPageRuntime {
           stroke.lockedAtServerMs !== null &&
           stroke.authorUserId !== this.#currentUserId,
         selected: this.#selected.has(stroke.strokeId),
+        focused: this.#focusedStrokeId === stroke.strokeId,
         attribute: "data-stroke-id",
       });
       this.#confirmedLayer.append(rendered.path);
@@ -899,6 +1000,7 @@ export class DrawingPageRuntime {
         locked: false,
         ownerOverride: false,
         selected: false,
+        focused: false,
         attribute: "data-stroke-id",
       });
       this.#draftLayer.append(rendered.path);
@@ -916,6 +1018,7 @@ export class DrawingPageRuntime {
         locked: false,
         ownerOverride: false,
         selected: false,
+        focused: false,
         attribute: "data-preview-id",
       });
       this.#previewLayer.append(rendered.path);
@@ -927,7 +1030,7 @@ export class DrawingPageRuntime {
         ? `${String(errors)} 条涂鸦未发送`
         : this.#unlocatableCount > 0
           ? `${String(this.#unlocatableCount)} 条涂鸦无法定位`
-          : "";
+          : this.#statusMessage;
     this.#syncToolbar();
     this.#refreshInteraction();
     const pendingDraftCount = [...this.#drafts.values()].filter(
@@ -984,6 +1087,7 @@ export class DrawingPageRuntime {
     locked: boolean;
     ownerOverride: boolean;
     selected: boolean;
+    focused: boolean;
     attribute: "data-stroke-id" | "data-preview-id";
   }): RenderedGeometry {
     const path = this.#document.createElementNS(SVG_NAMESPACE, "path");
@@ -996,6 +1100,9 @@ export class DrawingPageRuntime {
     }
     if (input.selected) {
       path.dataset.selected = "true";
+    }
+    if (input.focused) {
+      path.dataset.focused = "true";
     }
     const color = rgbCss(input.rgb);
     path.setAttribute("fill", color);
@@ -1178,6 +1285,32 @@ export class DrawingPageRuntime {
         width: Number(width.value),
       });
     });
+    const prevStroke = toolbarButton(this.#document, "上一条涂鸦");
+    prevStroke.dataset.action = "prev-stroke";
+    prevStroke.addEventListener("click", () => {
+      this.cycleStroke(-1);
+    });
+    const nextStroke = toolbarButton(this.#document, "下一条涂鸦");
+    nextStroke.dataset.action = "next-stroke";
+    nextStroke.addEventListener("click", () => {
+      this.cycleStroke(1);
+    });
+    const toggleStroke = toolbarButton(this.#document, "切换当前涂鸦选中");
+    toggleStroke.dataset.action = "toggle-stroke";
+    toggleStroke.setAttribute("aria-pressed", "false");
+    toggleStroke.addEventListener("click", () => {
+      this.toggleFocusedStrokeSelection();
+    });
+    const selectAll = toolbarButton(this.#document, "全选可操作涂鸦");
+    selectAll.dataset.action = "select-all";
+    selectAll.addEventListener("click", () => {
+      this.selectAllActionable();
+    });
+    const clearSelection = toolbarButton(this.#document, "清除选择");
+    clearSelection.dataset.action = "clear-selection";
+    clearSelection.addEventListener("click", () => {
+      this.clearSelection();
+    });
     const lock = toolbarButton(this.#document, "锁定选中");
     lock.addEventListener("click", () => this.requestSelectionAction("LOCK"));
     const unlock = toolbarButton(this.#document, "解锁选中");
@@ -1198,7 +1331,21 @@ export class DrawingPageRuntime {
     });
     const exit = toolbarButton(this.#document, "退出画笔");
     exit.addEventListener("click", () => this.handleCommand({ type: "EXIT" }));
-    toolbar.append(color, width, lock, unlock, remove, undo, retry, exit);
+    toolbar.append(
+      color,
+      width,
+      prevStroke,
+      nextStroke,
+      toggleStroke,
+      selectAll,
+      clearSelection,
+      lock,
+      unlock,
+      remove,
+      undo,
+      retry,
+      exit,
+    );
     this.#root.append(toolbar);
     this.#toolbar = toolbar;
     this.#syncToolbar();
@@ -1220,12 +1367,61 @@ export class DrawingPageRuntime {
     if (width !== null) {
       width.value = String(this.#width);
     }
-    const hasSelection = this.#selected.size > 0;
-    for (const label of ["锁定选中", "解锁选中", "删除选中"]) {
-      const button = toolbar.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
-      if (button !== null) {
-        button.disabled = !hasSelection;
-      }
+    const hasConfirmed = this.#confirmed.size > 0;
+    const hasFocusedStroke =
+      this.#focusedStrokeId !== null && this.#confirmed.has(this.#focusedStrokeId);
+    const hasActionable = [...this.#confirmed.values()].some((stroke) =>
+      isActionableStroke(stroke, this.#currentUserId, this.#role),
+    );
+    const prevStroke = toolbar.querySelector<HTMLButtonElement>('[data-action="prev-stroke"]');
+    if (prevStroke !== null) {
+      prevStroke.disabled = !hasConfirmed;
+    }
+    const nextStroke = toolbar.querySelector<HTMLButtonElement>('[data-action="next-stroke"]');
+    if (nextStroke !== null) {
+      nextStroke.disabled = !hasConfirmed;
+    }
+    const toggleStroke = toolbar.querySelector<HTMLButtonElement>('[data-action="toggle-stroke"]');
+    if (toggleStroke !== null) {
+      toggleStroke.disabled = !hasFocusedStroke;
+      toggleStroke.setAttribute(
+        "aria-pressed",
+        hasFocusedStroke && this.#selected.has(this.#focusedStrokeId!) ? "true" : "false",
+      );
+    }
+    const selectAll = toolbar.querySelector<HTMLButtonElement>('[data-action="select-all"]');
+    if (selectAll !== null) {
+      selectAll.disabled = !hasActionable;
+    }
+    const clearSelection = toolbar.querySelector<HTMLButtonElement>(
+      '[data-action="clear-selection"]',
+    );
+    if (clearSelection !== null) {
+      clearSelection.disabled = this.#selected.size === 0;
+    }
+    const selectedStrokes = [...this.#selected]
+      .map((strokeId) => this.#confirmed.get(strokeId))
+      .filter((stroke): stroke is AnnotationStroke => stroke !== undefined);
+    const canLock = selectedStrokes.some(
+      (stroke) => stroke.authorUserId === this.#currentUserId && stroke.lockedAtServerMs === null,
+    );
+    const canUnlock = selectedStrokes.some(
+      (stroke) => stroke.authorUserId === this.#currentUserId && stroke.lockedAtServerMs !== null,
+    );
+    const canDeleteSelected = selectedStrokes.some((stroke) =>
+      canDelete(stroke, this.#currentUserId, this.#role),
+    );
+    const lock = toolbar.querySelector<HTMLButtonElement>('[aria-label="锁定选中"]');
+    if (lock !== null) {
+      lock.disabled = !canLock;
+    }
+    const unlock = toolbar.querySelector<HTMLButtonElement>('[aria-label="解锁选中"]');
+    if (unlock !== null) {
+      unlock.disabled = !canUnlock;
+    }
+    const remove = toolbar.querySelector<HTMLButtonElement>('[aria-label="删除选中"]');
+    if (remove !== null) {
+      remove.disabled = !canDeleteSelected;
     }
     const undo = toolbar.querySelector<HTMLButtonElement>('[aria-label="撤销未提交"]');
     if (undo !== null) {
@@ -1239,6 +1435,185 @@ export class DrawingPageRuntime {
     }
   }
 
+  #activate(): void {
+    this.#previouslyFocused = this.#capturePreviouslyFocused();
+    this.#active = true;
+    this.#mountToolbar();
+    this.#syncToolbar();
+    this.#attachKeyDownListener();
+    this.#refreshInteraction();
+    this.#focusToolbar();
+  }
+
+  #attachKeyDownListener(): void {
+    if (this.#keyDownAttached) {
+      return;
+    }
+    this.#keyDownAttached = true;
+    this.#window.addEventListener("keydown", this.#keyDownListener);
+  }
+
+  #detachKeyDownListener(): void {
+    if (!this.#keyDownAttached) {
+      return;
+    }
+    this.#keyDownAttached = false;
+    this.#window.removeEventListener("keydown", this.#keyDownListener);
+  }
+
+  #handleKeyDown(event: KeyboardEvent): void {
+    if (this.#disposed || !this.#active) {
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (this.#activePen !== null || this.#activeSelection !== null) {
+        this.#cancelGesture();
+        this.#announce("已取消当前操作");
+        return;
+      }
+      this.#exit();
+      return;
+    }
+    if (this.#isEventInToolbar(event)) {
+      const active = this.#getActiveElement();
+      const isRangeInput =
+        active !== null &&
+        active.tagName.toLowerCase() === "input" &&
+        (active as HTMLInputElement).type === "range";
+      if (
+        !isRangeInput &&
+        (event.key === "ArrowRight" ||
+          event.key === "ArrowDown" ||
+          event.key === "ArrowLeft" ||
+          event.key === "ArrowUp" ||
+          event.key === "Home" ||
+          event.key === "End")
+      ) {
+        const controls = this.#enabledToolbarControls();
+        if (controls.length > 0) {
+          event.preventDefault();
+          const currentIndex = active === null ? -1 : controls.indexOf(active as FocusableElement);
+          let targetIndex: number;
+          if (event.key === "Home") {
+            targetIndex = 0;
+          } else if (event.key === "End") {
+            targetIndex = controls.length - 1;
+          } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+            targetIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % controls.length;
+          } else {
+            targetIndex =
+              currentIndex === -1
+                ? controls.length - 1
+                : (currentIndex - 1 + controls.length) % controls.length;
+          }
+          controls[targetIndex]?.focus();
+        }
+        return;
+      }
+    }
+    if ((event.key === "Delete" || event.key === "Backspace") && this.#selected.size > 0) {
+      const active = this.#getActiveElement();
+      if (active !== null && isEditableElement(active)) {
+        return;
+      }
+      event.preventDefault();
+      this.requestSelectionAction("DELETE");
+    }
+  }
+
+  #toggleStrokeSelection(strokeId: string): boolean {
+    const stroke = this.#confirmed.get(strokeId);
+    if (stroke === undefined) {
+      return false;
+    }
+    this.#focusedStrokeId = strokeId;
+    let selected: boolean;
+    if (this.#selected.has(strokeId)) {
+      this.#selected.delete(strokeId);
+      selected = false;
+    } else {
+      this.#selected.add(strokeId);
+      selected = true;
+    }
+    const strokeIds = [...this.#confirmed.keys()];
+    const index = strokeIds.indexOf(strokeId) + 1;
+    const prefix = selected ? "已选中" : "已取消选中";
+    this.#statusMessage = `${prefix}第 ${String(index)}/${String(strokeIds.length)} 条涂鸦，当前共选中 ${String(this.#selected.size)} 条`;
+    this.#renderAll();
+    return selected;
+  }
+
+  #describeFocusedStroke(stroke: AnnotationStroke, index: number, total: number): string {
+    const lockState = stroke.lockedAtServerMs !== null ? "已锁定" : "未锁定";
+    const selectState = this.#selected.has(stroke.strokeId) ? "已选中" : "未选中";
+    return `第 ${String(index)}/${String(total)} 条涂鸦（${lockState}，${selectState}），当前共选中 ${String(this.#selected.size)} 条`;
+  }
+
+  #announce(message: string): void {
+    this.#statusMessage = message;
+    const errors = [...this.#drafts.values()].filter((draft) => draft.status === "ERROR").length;
+    if (errors === 0) {
+      this.#notice.textContent = message;
+    }
+  }
+
+  #enabledToolbarControls(): FocusableElement[] {
+    if (this.#toolbar === null) {
+      return [];
+    }
+    return [
+      ...this.#toolbar.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input"),
+    ].filter((control) => !control.disabled);
+  }
+
+  #focusToolbar(): void {
+    if (this.#toolbar === null) {
+      return;
+    }
+    const firstButton = this.#toolbar.querySelector<HTMLButtonElement>("button:not(:disabled)");
+    firstButton?.focus();
+  }
+
+  #capturePreviouslyFocused(): FocusableElement | null {
+    const active = this.#document.activeElement;
+    if (
+      active === null ||
+      active === this.#document.body ||
+      active === this.#document.documentElement
+    ) {
+      return null;
+    }
+    const root = this.#surface.getRootNode();
+    const shadowHost = root !== this.#document && "host" in root ? (root as ShadowRoot).host : null;
+    if (active === shadowHost || this.#surface.contains(active)) {
+      return null;
+    }
+    return isFocusableElement(active) ? active : null;
+  }
+
+  #getActiveElement(): Element | null {
+    const root = this.#surface.getRootNode();
+    if (root !== this.#document && "activeElement" in root) {
+      const shadowActive = (root as ShadowRoot).activeElement;
+      if (shadowActive !== null) {
+        return shadowActive;
+      }
+    }
+    return this.#document.activeElement;
+  }
+
+  #isEventInToolbar(event: KeyboardEvent): boolean {
+    if (this.#toolbar === null) {
+      return false;
+    }
+    if (typeof event.composedPath === "function" && event.composedPath().includes(this.#toolbar)) {
+      return true;
+    }
+    const active = this.#getActiveElement();
+    return active !== null && this.#toolbar.contains(active);
+  }
+
   #cancelGesture(): void {
     this.#activePen = null;
     this.#activeSelection = null;
@@ -1247,11 +1622,28 @@ export class DrawingPageRuntime {
   }
 
   #exit(): void {
+    const wasActive = this.#active;
     this.#active = false;
+    this.#detachKeyDownListener();
     this.#cancelGesture();
+    if (this.#focusedStrokeId !== null) {
+      const focusedPath = this.#renderedConfirmed.get(this.#focusedStrokeId)?.path;
+      if (focusedPath !== undefined) {
+        delete focusedPath.dataset.focused;
+      }
+      this.#focusedStrokeId = null;
+    }
     this.#toolbar?.remove();
     this.#toolbar = null;
     this.#refreshInteraction();
+    if (wasActive && !this.#disposed) {
+      this.#announce("已退出画笔模式");
+    }
+    const previous = this.#previouslyFocused;
+    this.#previouslyFocused = null;
+    if (wasActive && !this.#disposed && previous !== null && previous.isConnected) {
+      previous.focus();
+    }
     this.#emitStateReport();
   }
 
@@ -1461,6 +1853,39 @@ function canDelete(stroke: AnnotationStroke, userId: string | null, role: Drawin
   return stroke.lockedAtServerMs === null || stroke.authorUserId === userId || role === "OWNER";
 }
 
+function isActionableStroke(
+  stroke: AnnotationStroke,
+  userId: string | null,
+  role: DrawingRole,
+): boolean {
+  return canDelete(stroke, userId, role) || stroke.authorUserId === userId;
+}
+
+type FocusableElement = Element & { focus: () => void };
+
+function isFocusableElement(element: Element): element is FocusableElement {
+  return typeof (element as Partial<FocusableElement>).focus === "function";
+}
+
+function isEditableElement(element: Element): boolean {
+  const tag = element.tagName.toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select") {
+    return true;
+  }
+  return (element as HTMLElement).isContentEditable === true;
+}
+
+function toolLabel(tool: DrawingTool): string {
+  switch (tool) {
+    case "PEN":
+      return "画笔";
+    case "ERASER":
+      return "橡皮擦";
+    case "SELECT":
+      return "框选";
+  }
+}
+
 function validPointerSample(sample: DrawingPointerSample): boolean {
   return (
     Number.isSafeInteger(sample.pointerId) &&
@@ -1601,6 +2026,11 @@ const DRAWING_STYLES = `
   [data-locked="true"] {
     filter: drop-shadow(0 0 3px rgb(255 204 64));
   }
+  [data-focused="true"] {
+    stroke: rgb(255 255 255);
+    stroke-width: 2.5;
+    filter: drop-shadow(0 0 6px rgb(89 166 255)) drop-shadow(0 0 2px rgb(255 255 255));
+  }
   .syncaction-selection-lasso {
     fill: rgb(66 153 255 / 12%);
     stroke: rgb(93 171 255);
@@ -1632,12 +2062,14 @@ const DRAWING_STYLES = `
   }
   .syncaction-drawing-toolbar button {
     appearance: none;
+    flex-shrink: 0;
     padding: 6px 9px;
     border: 1px solid rgb(255 255 255 / 14%);
     border-radius: 10px;
     color: white;
     background: rgb(255 255 255 / 8%);
     font: inherit;
+    white-space: nowrap;
   }
   .syncaction-drawing-toolbar button[aria-pressed="true"] {
     border-color: rgb(105 174 255 / 75%);

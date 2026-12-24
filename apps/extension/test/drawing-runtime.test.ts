@@ -574,6 +574,294 @@ describe("DrawingPageRuntime", () => {
     expect(harness.surface.querySelector(`[data-stroke-id="${draft.strokeId}"]`)).toBeNull();
     harness.dispose();
   });
+
+  it("saves host focus on TOGGLE_PEN and applyState activation, focuses toolbar, and restores focus on Escape", () => {
+    const hostButton = document.createElement("button");
+    hostButton.textContent = "Host action";
+    document.body.append(hostButton);
+    hostButton.focus();
+    expect(document.activeElement).toBe(hostButton);
+
+    const harness = createHarness();
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+
+    const firstToolbarButton = harness.surface.querySelector<HTMLButtonElement>(
+      '[role="toolbar"] button:not(:disabled)',
+    );
+    expect(firstToolbarButton).not.toBeNull();
+    const shadowRoot = harness.surface.getRootNode() as ShadowRoot;
+    expect(shadowRoot.activeElement).toBe(firstToolbarButton);
+
+    // Updating state while already active must not steal focus or overwrite saved host focus.
+    const selectButton = harness.surface.querySelector<HTMLButtonElement>('[data-tool="SELECT"]');
+    selectButton?.focus();
+    harness.runtime.applyState({
+      active: true,
+      tool: "SELECT",
+      rgb: { r: 255, g: 0, b: 0 },
+      width: 10,
+    });
+    expect(shadowRoot.activeElement).toBe(selectButton);
+
+    // Pressing Escape exits drawing mode, removes toolbar, announces exit, and restores host focus.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    expect(harness.runtime.getState().active).toBe(false);
+    expect(harness.surface.querySelector('[role="toolbar"]')).toBeNull();
+    expect(document.activeElement).toBe(hostButton);
+    const notice = harness.surface.querySelector('[role="status"]');
+    expect(notice?.getAttribute("aria-live")).toBe("polite");
+    expect(notice?.textContent).toContain("已退出画笔模式");
+
+    // Activating via applyState({ active: true }) also transfers focus and restores on exit.
+    harness.runtime.applyState({
+      active: true,
+      tool: "PEN",
+      rgb: { r: 0, g: 122, b: 255 },
+      width: 6,
+    });
+    expect(shadowRoot.activeElement).toBe(
+      harness.surface.querySelector('[role="toolbar"] button:not(:disabled)'),
+    );
+
+    // Disconnected host element should not throw on exit.
+    hostButton.remove();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    expect(harness.runtime.getState().active).toBe(false);
+    harness.dispose();
+  });
+
+  it("cancels an active gesture on first Escape and exits on second Escape", () => {
+    const hostButton = document.createElement("button");
+    document.body.append(hostButton);
+    hostButton.focus();
+
+    const harness = createHarness();
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+    harness.runtime.beginStroke(pointer(1, 150, 150, 0.5, harness.target));
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    expect(harness.runtime.getState().active).toBe(true);
+    expect(harness.surface.querySelector('[role="toolbar"]')).not.toBeNull();
+    expect(harness.surface.querySelector('[role="status"]')?.textContent).toContain("已取消");
+
+    // Releasing pointer after cancellation does not emit a stroke.
+    harness.runtime.endStroke(pointer(1, 250, 220, 0.5));
+    expect(harness.finals).toEqual([]);
+
+    // Second Escape exits and restores focus.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    expect(harness.runtime.getState().active).toBe(false);
+    expect(document.activeElement).toBe(hostButton);
+    harness.dispose();
+  });
+
+  it("supports roving arrow navigation in toolbar and Delete/Backspace for selected strokes", () => {
+    const harness = createHarness();
+    const ownUnlocked = stroke(1, currentUserId, false);
+    harness.runtime.renderConfirmed([ownUnlocked]);
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+
+    const shadowRoot = harness.surface.getRootNode() as ShadowRoot;
+    const penButton = harness.surface.querySelector<HTMLButtonElement>('[data-tool="PEN"]')!;
+    const eraserButton = harness.surface.querySelector<HTMLButtonElement>('[data-tool="ERASER"]')!;
+    const exitButton = harness.surface.querySelector<HTMLButtonElement>('[aria-label="退出画笔"]')!;
+    expect(shadowRoot.activeElement).toBe(penButton);
+
+    penButton.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "ArrowRight",
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      }),
+    );
+    expect(shadowRoot.activeElement).toBe(eraserButton);
+
+    eraserButton.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "End",
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      }),
+    );
+    expect(shadowRoot.activeElement).toBe(exitButton);
+
+    exitButton.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Home",
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      }),
+    );
+    expect(shadowRoot.activeElement).toBe(penButton);
+
+    // ArrowLeft wraps to last enabled control.
+    penButton.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "ArrowLeft",
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      }),
+    );
+    expect(shadowRoot.activeElement).toBe(exitButton);
+
+    // Range input keeps native arrow behavior (does not move focus away).
+    const rangeInput = harness.surface.querySelector<HTMLInputElement>('input[type="range"]')!;
+    rangeInput.focus();
+    rangeInput.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "ArrowRight",
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      }),
+    );
+    expect(shadowRoot.activeElement).toBe(rangeInput);
+
+    // Selecting a stroke and pressing Delete emits DELETE selection intent.
+    penButton.focus();
+    harness.runtime.cycleStroke(1);
+    harness.runtime.toggleFocusedStrokeSelection();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", cancelable: true }));
+    expect(harness.selections).toEqual([intent("DELETE", ownUnlocked)]);
+    harness.dispose();
+  });
+
+  it("toggles stroke selection on single click in SELECT mode without dragging and updates button permissions", () => {
+    const harness = createHarness({ role: "MEMBER" });
+    const ownUnlocked = stroke(1, currentUserId, false);
+    const otherLocked = stroke(2, otherUserId, true);
+    harness.runtime.renderConfirmed([ownUnlocked, otherLocked]);
+    harness.runtime.handleCommand({ type: "SET_TOOL", tool: "SELECT" });
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+
+    const lockButton = harness.surface.querySelector<HTMLButtonElement>('[aria-label="锁定选中"]')!;
+    const unlockButton =
+      harness.surface.querySelector<HTMLButtonElement>('[aria-label="解锁选中"]')!;
+    const deleteButton =
+      harness.surface.querySelector<HTMLButtonElement>('[aria-label="删除选中"]')!;
+    expect(lockButton.disabled).toBe(true);
+    expect(unlockButton.disabled).toBe(true);
+    expect(deleteButton.disabled).toBe(true);
+
+    // Single click (no drag) on ownUnlocked at (240, 190).
+    harness.runtime.beginStroke(pointer(21, 240, 190, 0.5, harness.target));
+    harness.runtime.endStroke(pointer(21, 242, 191, 0.5));
+
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([ownUnlocked.strokeId]);
+    expect(lockButton.disabled).toBe(false);
+    expect(unlockButton.disabled).toBe(true);
+    expect(deleteButton.disabled).toBe(false);
+    expect(harness.surface.querySelector('[role="status"]')?.textContent).toContain("已选中");
+
+    // Clicking the same stroke again deselects it.
+    harness.runtime.beginStroke(pointer(22, 240, 190, 0.5, harness.target));
+    harness.runtime.endStroke(pointer(22, 240, 190, 0.5));
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([]);
+    expect(lockButton.disabled).toBe(true);
+    expect(deleteButton.disabled).toBe(true);
+    expect(harness.surface.querySelector('[role="status"]')?.textContent).toContain("已取消选中");
+
+    // Clicking another user's locked stroke selects it, but lock/unlock/delete stay disabled for MEMBER.
+    harness.runtime.beginStroke(pointer(23, 590, 310, 0.5, harness.target));
+    harness.runtime.endStroke(pointer(23, 590, 310, 0.5));
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([otherLocked.strokeId]);
+    expect(lockButton.disabled).toBe(true);
+    expect(unlockButton.disabled).toBe(true);
+    expect(deleteButton.disabled).toBe(true);
+    harness.dispose();
+  });
+
+  it("cycles confirmed strokes from toolbar, toggles selection, selects all actionable, clears, and invokes lock/unlock/delete without pointer events", () => {
+    const harness = createHarness({ role: "MEMBER" });
+    const ownUnlocked = stroke(1, currentUserId, false);
+    const ownLocked = stroke(2, currentUserId, true);
+    const otherLocked = stroke(3, otherUserId, true);
+    harness.runtime.renderConfirmed([ownUnlocked, ownLocked, otherLocked]);
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+
+    const prevButton = harness.surface.querySelector<HTMLButtonElement>(
+      '[data-action="prev-stroke"]',
+    )!;
+    const nextButton = harness.surface.querySelector<HTMLButtonElement>(
+      '[data-action="next-stroke"]',
+    )!;
+    const toggleButton = harness.surface.querySelector<HTMLButtonElement>(
+      '[data-action="toggle-stroke"]',
+    )!;
+    const selectAllButton = harness.surface.querySelector<HTMLButtonElement>(
+      '[data-action="select-all"]',
+    )!;
+    const clearButton = harness.surface.querySelector<HTMLButtonElement>(
+      '[data-action="clear-selection"]',
+    )!;
+    const lockButton = harness.surface.querySelector<HTMLButtonElement>('[aria-label="锁定选中"]')!;
+    const unlockButton =
+      harness.surface.querySelector<HTMLButtonElement>('[aria-label="解锁选中"]')!;
+    const deleteButton =
+      harness.surface.querySelector<HTMLButtonElement>('[aria-label="删除选中"]')!;
+    const notice = harness.surface.querySelector('[role="status"]')!;
+
+    expect(prevButton.disabled).toBe(false);
+    expect(nextButton.disabled).toBe(false);
+    expect(toggleButton.disabled).toBe(true);
+    expect(clearButton.disabled).toBe(true);
+
+    // Cycle next -> focuses first stroke (ownUnlocked).
+    nextButton.click();
+    expect(requireStrokePath(harness.surface, ownUnlocked.strokeId).dataset.focused).toBe("true");
+    expect(toggleButton.disabled).toBe(false);
+    expect(toggleButton.getAttribute("aria-pressed")).toBe("false");
+    expect(notice.textContent).toContain("第 1/3 条涂鸦");
+
+    // Toggle selection on focused stroke -> selects ownUnlocked and enables lock & delete.
+    toggleButton.click();
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([ownUnlocked.strokeId]);
+    expect(toggleButton.getAttribute("aria-pressed")).toBe("true");
+    expect(lockButton.disabled).toBe(false);
+    expect(unlockButton.disabled).toBe(true);
+    expect(deleteButton.disabled).toBe(false);
+    expect(clearButton.disabled).toBe(false);
+    expect(notice.textContent).toContain("当前共选中 1 条");
+
+    // Invoke lock from toolbar.
+    lockButton.click();
+    expect(harness.selections).toEqual([intent("LOCK", ownUnlocked)]);
+
+    // Cycle next -> focuses ownLocked, toggle selects it, invoke unlock.
+    nextButton.click();
+    expect(requireStrokePath(harness.surface, ownLocked.strokeId).dataset.focused).toBe("true");
+    expect(notice.textContent).toContain("第 2/3 条涂鸦");
+    expect(notice.textContent).toContain("已锁定");
+    toggleButton.click();
+    expect(unlockButton.disabled).toBe(false);
+    unlockButton.click();
+    expect(harness.selections).toEqual([intent("LOCK", ownUnlocked), intent("UNLOCK", ownLocked)]);
+
+    // Select all actionable excludes otherLocked for MEMBER.
+    selectAllButton.click();
+    expect(harness.runtime.getState().selectedStrokeIds.sort()).toEqual(
+      [ownUnlocked.strokeId, ownLocked.strokeId].sort(),
+    );
+    expect(notice.textContent).toContain("已全选 2 条可操作涂鸦");
+
+    // Clear selection disables action buttons.
+    clearButton.click();
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([]);
+    expect(clearButton.disabled).toBe(true);
+    expect(lockButton.disabled).toBe(true);
+    expect(unlockButton.disabled).toBe(true);
+    expect(deleteButton.disabled).toBe(true);
+    expect(notice.textContent).toContain("已清除选择");
+
+    // Cycle prev wraps around from index 1 -> index 0.
+    prevButton.click();
+    expect(requireStrokePath(harness.surface, ownUnlocked.strokeId).dataset.focused).toBe("true");
+    harness.dispose();
+  });
 });
 
 function createHarness(
