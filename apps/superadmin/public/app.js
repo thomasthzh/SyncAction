@@ -133,7 +133,17 @@ import {
  *   drawer: DrawerState | null;
  *   bindingTargetUserId: string | null;
  *   drawerReturnFocus: FocusToken | null;
- *   focusIntent: "drawer-initial" | "drawer-return" | null;
+ *   focusIntent:
+ *     | "drawer-initial"
+ *     | "drawer-return"
+ *     | "drawer-confirmation"
+ *     | "drawer-details"
+ *     | "approvals-next"
+ *     | "binding-confirmation"
+ *     | "binding-form"
+ *     | "binding-complete"
+ *     | "activation-form"
+ *     | null;
  *   userFilters: {
  *     query: string;
  *     status: "ALL" | "PENDING" | "ACTIVE" | "SUSPENDED" | "REVOKED";
@@ -268,7 +278,17 @@ export function createConsoleApp(options) {
     renderUsersAndDevices,
     renderAudit,
     renderDiagnostics,
-  } = createWorkspaceViews({ state, document: documentObject, dom });
+  } = createWorkspaceViews({
+    state,
+    document: documentObject,
+    dom,
+    onResultCount(scope, text) {
+      if (lastResultCounts[scope] !== null && lastResultCounts[scope] !== text) {
+        pendingFilterAnnouncement = text;
+      }
+      lastResultCounts[scope] = text;
+    },
+  });
   let started = false;
   let rendering = false;
   let generation = 0;
@@ -278,6 +298,30 @@ export function createConsoleApp(options) {
   const activeControllers = new Set();
   /** @type {Promise<void>} */
   let authoritativeRefreshTail = Promise.resolve();
+  /** @type {{ root: HTMLElement; alert: HTMLElement; status: HTMLElement } | null} */
+  let liveRegions = null;
+  /** @type {HTMLElement | null} */
+  let viewHost = null;
+  /**
+   * @type {{
+   *   shell: HTMLElement;
+   *   sidebar: HTMLElement;
+   *   main: HTMLElement;
+   *   header: HTMLElement;
+   *   banners: HTMLElement;
+   *   content: HTMLElement;
+   *   drawerSlot: HTMLElement;
+   * } | null}
+   */
+  let consoleShell = null;
+  let lastAlertMessage = "";
+  let lastStatusMessage = "";
+  /** @type {{ rooms: string | null; users: string | null }} */
+  let lastResultCounts = { rooms: null, users: null };
+  /** @type {string | null} */
+  let pendingFilterAnnouncement = null;
+  /** @type {string | null} */
+  let preferredPendingUserId = null;
 
   /** @param {string | null} [message] */
   function clearSession(message = null) {
@@ -286,6 +330,10 @@ export function createConsoleApp(options) {
     activeControllers.clear();
     transientReadController = null;
     authoritativeRefreshTail = Promise.resolve();
+    consoleShell = null;
+    lastResultCounts = { rooms: null, users: null };
+    pendingFilterAnnouncement = null;
+    preferredPendingUserId = null;
     Object.assign(state, createConsoleState());
     state.error = message;
     render();
@@ -309,7 +357,7 @@ export function createConsoleApp(options) {
       root.addEventListener("click", clickHandler);
       root.addEventListener("submit", submitHandler);
       root.addEventListener("change", changeHandler);
-      root.addEventListener("keydown", keydownHandler);
+      documentObject.addEventListener("keydown", keydownHandler);
     }
     const operationGeneration = generation;
     const controller = beginTransientRead();
@@ -341,11 +389,19 @@ export function createConsoleApp(options) {
     activeControllers.clear();
     transientReadController = null;
     authoritativeRefreshTail = Promise.resolve();
+    liveRegions = null;
+    viewHost = null;
+    consoleShell = null;
+    lastAlertMessage = "";
+    lastStatusMessage = "";
+    lastResultCounts = { rooms: null, users: null };
+    pendingFilterAnnouncement = null;
+    preferredPendingUserId = null;
     Object.assign(state, createConsoleState());
     root.removeEventListener("click", clickHandler);
     root.removeEventListener("submit", submitHandler);
     root.removeEventListener("change", changeHandler);
-    root.removeEventListener("keydown", keydownHandler);
+    documentObject.removeEventListener("keydown", keydownHandler);
     root.replaceChildren();
   }
 
@@ -624,6 +680,7 @@ export function createConsoleApp(options) {
       state.bindingTargetUserId = targetUser.id;
       state.error = null;
       state.notice = null;
+      state.focusIntent = "binding-confirmation";
       render();
       return;
     }
@@ -772,6 +829,8 @@ export function createConsoleApp(options) {
         state.currentView = view;
         state.notice = null;
         state.error = null;
+        lastResultCounts = { rooms: null, users: null };
+        pendingFilterAnnouncement = null;
         render();
         if (target.getAttribute("data-focus-binding") === "true") {
           const select = root.querySelector('[data-form="prepare-linked-user"] select');
@@ -786,6 +845,7 @@ export function createConsoleApp(options) {
     if (action === "dismiss-activation-key") {
       state.oneTimeActivation = null;
       state.notice = null;
+      state.focusIntent = "activation-form";
       render();
       return;
     }
@@ -835,6 +895,7 @@ export function createConsoleApp(options) {
       }
       state.bindingTargetUserId = null;
       state.error = null;
+      state.focusIntent = "binding-form";
       render();
       return;
     }
@@ -862,6 +923,7 @@ export function createConsoleApp(options) {
           }
           state.bindingTargetUserId = null;
           state.notice = "普通账号绑定成功";
+          state.focusIntent = "binding-complete";
         },
         fetchBindingProjection,
       );
@@ -890,8 +952,10 @@ export function createConsoleApp(options) {
           `approve:${userId}`,
           (signal) => api.approveUser(userId, signal),
           () => {
+            preferredPendingUserId = nextPendingUserIdAfter(userId);
             applyApprovalSuccess(userId);
             state.notice = "账号已批准";
+            state.focusIntent = "approvals-next";
           },
           fetchApprovalProjection,
         );
@@ -901,6 +965,12 @@ export function createConsoleApp(options) {
     if (action === "view-devices" && isButton(target)) {
       const userId = target.getAttribute("data-user-id");
       if (userId !== null) {
+        if (state.selectedUserId === userId) {
+          state.selectedUserId = null;
+          state.error = null;
+          render();
+          return;
+        }
         const operationGeneration = generation;
         const controller = beginTransientRead();
         try {
@@ -976,6 +1046,7 @@ export function createConsoleApp(options) {
       }
       state.drawer.confirmation = null;
       state.drawer.error = null;
+      state.focusIntent = "drawer-details";
       render();
       return;
     }
@@ -987,6 +1058,7 @@ export function createConsoleApp(options) {
       if (roomAction === "soft-delete" || roomAction === "restore") {
         state.drawer.confirmation = buildRoomConfirmation(roomAction, state.drawer.room);
         state.drawer.error = null;
+        state.focusIntent = "drawer-confirmation";
         render();
       } else if (roomAction === "transfer") {
         const select = root.querySelector('[data-field="transfer-target"]');
@@ -1000,6 +1072,7 @@ export function createConsoleApp(options) {
               newOwnerUsername: member.username,
             });
             state.drawer.error = null;
+            state.focusIntent = "drawer-confirmation";
             render();
           }
         }
@@ -1094,7 +1167,9 @@ export function createConsoleApp(options) {
     if (!isElement(dialog)) {
       return;
     }
-    const focusable = [...dialog.querySelectorAll("button, input, select, [tabindex]")].filter(
+    const focusable = [
+      ...dialog.querySelectorAll("button, input, select, textarea, a[href], [tabindex]"),
+    ].filter(
       (element) =>
         isFocusableElement(element) &&
         (!("disabled" in element) || element.disabled !== true) &&
@@ -1109,16 +1184,37 @@ export function createConsoleApp(options) {
     }
     const first = focusable[0];
     const last = focusable.at(-1);
-    if (
-      (!event.shiftKey && documentObject.activeElement === last) ||
-      (event.shiftKey && documentObject.activeElement === first)
-    ) {
+    const active = documentObject.activeElement;
+    const activeInsideDialog = isElement(active) && active !== dialog && dialog.contains(active);
+    if (!activeInsideDialog) {
+      event.preventDefault();
+      const destination = event.shiftKey ? last : first;
+      if (isFocusableElement(destination)) {
+        destination.focus();
+      }
+      return;
+    }
+    if ((!event.shiftKey && active === last) || (event.shiftKey && active === first)) {
       event.preventDefault();
       const destination = event.shiftKey ? last : first;
       if (isFocusableElement(destination)) {
         destination.focus();
       }
     }
+  }
+
+  /** @param {string} userId */
+  function nextPendingUserIdAfter(userId) {
+    const ordered = selectUsers(state.pendingUsers, {
+      status: "PENDING",
+      sortBy: "createdAt",
+      direction: "asc",
+    });
+    const index = ordered.findIndex((user) => user.id === userId);
+    if (index === -1) {
+      return ordered[0]?.id ?? null;
+    }
+    return ordered[index + 1]?.id ?? ordered[index - 1]?.id ?? null;
   }
 
   /** @param {string} userId */
@@ -1294,15 +1390,109 @@ export function createConsoleApp(options) {
     }
   }
 
+  function ensureRootContainers() {
+    if (
+      liveRegions === null ||
+      !liveRegions.root.isConnected ||
+      liveRegions.root.parentNode !== root
+    ) {
+      const regionHost = node("div", "sr-only");
+      regionHost.setAttribute("data-region", "live-regions");
+      const alertRegion = node("div", "");
+      alertRegion.setAttribute("data-live-region", "alert");
+      alertRegion.setAttribute("role", "alert");
+      alertRegion.setAttribute("aria-live", "assertive");
+      alertRegion.setAttribute("aria-atomic", "true");
+      const statusRegion = node("div", "");
+      statusRegion.setAttribute("data-live-region", "status");
+      statusRegion.setAttribute("role", "status");
+      statusRegion.setAttribute("aria-live", "polite");
+      statusRegion.setAttribute("aria-atomic", "true");
+      regionHost.append(alertRegion, statusRegion);
+      liveRegions = { root: regionHost, alert: alertRegion, status: statusRegion };
+      root.append(regionHost);
+    }
+    if (viewHost === null || !viewHost.isConnected || viewHost.parentNode !== root) {
+      viewHost = node("div", "console-view-host");
+      root.append(viewHost);
+    }
+    return { liveRegions, viewHost };
+  }
+
+  function ensureConsoleShell() {
+    const { viewHost: host } = ensureRootContainers();
+    if (
+      consoleShell !== null &&
+      consoleShell.shell.isConnected &&
+      consoleShell.shell.parentNode === host
+    ) {
+      return consoleShell;
+    }
+    const shell = node("div", "console-shell");
+    const sidebar = node("aside", "console-sidebar");
+    const main = node("main", "console-main");
+    const header = node("header", "console-header");
+    const banners = node("div", "console-banners");
+    banners.setAttribute("data-region", "banners");
+    const content = node("div", "console-content");
+    main.append(header, banners, content);
+    const drawerSlot = node("div", "drawer-slot");
+    drawerSlot.setAttribute("data-region", "drawer-slot");
+    shell.append(sidebar, main, drawerSlot);
+    host.replaceChildren(shell);
+    consoleShell = { shell, sidebar, main, header, banners, content, drawerSlot };
+    return consoleShell;
+  }
+
+  function syncLiveRegions() {
+    const { liveRegions: regions } = ensureRootContainers();
+    const alertMessage = state.drawer?.error ?? state.error ?? "";
+    if (alertMessage !== lastAlertMessage) {
+      regions.alert.textContent = alertMessage;
+      lastAlertMessage = alertMessage;
+    }
+    const statusParts = [state.notice, state.refreshWarning].filter(
+      (part) => typeof part === "string" && part !== "",
+    );
+    const statusMessage = statusParts.join("；");
+    if (statusMessage !== lastStatusMessage) {
+      regions.status.textContent = statusMessage;
+      lastStatusMessage = statusMessage;
+      pendingFilterAnnouncement = null;
+    } else if (pendingFilterAnnouncement !== null) {
+      regions.status.textContent = pendingFilterAnnouncement;
+      pendingFilterAnnouncement = null;
+    }
+  }
+
+  /**
+   * @param {HTMLElement} element
+   * @param {boolean} isInert
+   */
+  function setRegionInert(element, isInert) {
+    if (isInert) {
+      element.setAttribute("inert", "");
+      element.setAttribute("aria-hidden", "true");
+    } else {
+      element.removeAttribute("inert");
+      element.removeAttribute("aria-hidden");
+    }
+    if ("inert" in element) {
+      element.inert = isInert;
+    }
+  }
+
   function renderWorkspace() {
     const retainedFocus = focusTokenForElement(documentObject.activeElement);
     const retainedNavScroll = root.querySelector(".console-sidebar nav")?.scrollLeft ?? 0;
     const noteDraft = root.querySelector('[data-form="activation-grant"] input[name="note"]');
     if (isInput(noteDraft) && state.authenticated) state.activationDraft = noteDraft.value;
-    root.replaceChildren();
+    const { viewHost: host } = ensureRootContainers();
     root.setAttribute("data-authenticated", String(state.authenticated));
     if (!state.authenticated) {
-      root.append(renderLogin());
+      consoleShell = null;
+      host.replaceChildren(renderLogin());
+      syncLiveRegions();
       restoreFocusAfterRender(retainedFocus);
       return;
     }
@@ -1310,53 +1500,67 @@ export function createConsoleApp(options) {
       state.onboarding !== null &&
       (state.onboarding.passwordChangeRequired || state.onboarding.totpEnrollmentRequired)
     ) {
-      root.append(renderOnboarding());
+      consoleShell = null;
+      host.replaceChildren(renderOnboarding());
+      syncLiveRegions();
       restoreFocusAfterRender(retainedFocus);
       return;
     }
-    const shell = node("div", "console-shell");
-    shell.append(renderSidebar());
-    const main = node("main", "console-main");
-    main.append(renderHeader());
+    const shell = ensureConsoleShell();
+    shell.sidebar.replaceChildren(renderSidebarContent());
+    shell.header.replaceChildren(renderHeaderContent());
+    const bannerNodes = [];
     if (state.error !== null) {
       const error = messageBanner(state.error, "danger");
       error.setAttribute("data-region", "mutation-error");
-      main.append(error);
+      bannerNodes.push(error);
     }
     if (state.notice !== null) {
       const notice = messageBanner(state.notice, "success");
       notice.setAttribute("data-region", "mutation-notice");
-      main.append(notice);
+      bannerNodes.push(notice);
     }
     if (state.refreshWarning !== null) {
       const warning = messageBanner(state.refreshWarning, "warning");
       warning.setAttribute("data-region", "refresh-warning");
-      main.append(warning);
+      warning.setAttribute("role", "status");
+      warning.setAttribute("aria-live", "off");
+      bannerNodes.push(warning);
     }
-    const content = node("div", "console-content");
+    shell.banners.replaceChildren(...bannerNodes);
+    const contentFragment = documentObject.createDocumentFragment();
     if (state.currentView === "overview") {
-      content.append(renderOverview());
-      if (state.principal?.linkedUserId === null) content.append(renderLinkedUserBinding());
+      contentFragment.append(renderOverview());
+      if (state.principal?.linkedUserId === null) contentFragment.append(renderLinkedUserBinding());
     } else if (state.currentView === "approvals") {
-      content.append(sectionHeading("用户审批", "优先处理待审批账号"));
-      content.append(renderPendingUsers());
+      const heading = sectionHeading("用户审批", "优先处理待审批账号");
+      const headingTitle = heading.querySelector("h2");
+      if (headingTitle !== null) {
+        headingTitle.setAttribute("data-heading", "approvals");
+        headingTitle.tabIndex = -1;
+      }
+      contentFragment.append(heading);
+      contentFragment.append(renderPendingUsers());
     } else if (state.currentView === "activation-keys") {
-      content.append(renderActivationKeys());
+      contentFragment.append(renderActivationKeys());
     } else if (state.currentView === "rooms") {
-      content.append(renderRoomManagement());
+      contentFragment.append(renderRoomManagement());
     } else if (state.currentView === "users") {
-      content.append(renderUsersAndDevices());
+      contentFragment.append(renderUsersAndDevices());
     } else if (state.currentView === "audit") {
-      content.append(renderAudit());
+      contentFragment.append(renderAudit());
     } else {
-      content.append(renderDiagnostics());
+      contentFragment.append(renderDiagnostics());
     }
-    main.append(content);
-    shell.append(main);
+    shell.content.replaceChildren(contentFragment);
     if (state.drawer !== null) {
-      shell.append(renderDrawer(state.drawer));
+      shell.drawerSlot.replaceChildren(renderDrawer(state.drawer));
+    } else {
+      shell.drawerSlot.replaceChildren();
     }
-    root.append(shell);
+    const drawerOpen = state.drawer !== null;
+    setRegionInert(shell.sidebar, drawerOpen);
+    setRegionInert(shell.main, drawerOpen);
     if (state.pendingActions.has("refresh-data")) {
       for (const button of root.querySelectorAll(
         'form[data-form="activation-grant"] button[type="submit"], [data-action="approve-user"], [data-action="revoke-activation-grant"], [data-action="confirm-linked-user"], [data-action="confirm-room-action"], [data-action="logout"]',
@@ -1367,8 +1571,9 @@ export function createConsoleApp(options) {
         }
       }
     }
-    const nav = root.querySelector(".console-sidebar nav");
+    const nav = shell.sidebar.querySelector("nav");
     if (nav !== null) nav.scrollLeft = retainedNavScroll;
+    syncLiveRegions();
     restoreFocusAfterRender(retainedFocus);
   }
 
@@ -1381,11 +1586,14 @@ export function createConsoleApp(options) {
     const attributes = {};
     for (const name of [
       "data-action",
+      "data-room-action",
       "data-nav-view",
       "data-user-id",
       "data-room-id",
+      "data-grant-id",
       "data-filter",
       "data-field",
+      "data-heading",
       "name",
       "type",
     ]) {
@@ -1411,7 +1619,7 @@ export function createConsoleApp(options) {
         Object.entries(token.attributes).every(
           ([name, value]) => candidate.getAttribute(name) === value,
         ) &&
-        isFocusableElement(candidate)
+        isEnabledFocusableElement(candidate)
       ) {
         return candidate;
       }
@@ -1419,23 +1627,116 @@ export function createConsoleApp(options) {
     return null;
   }
 
+  /**
+   * @param {string[]} selectors
+   */
+  function focusFirstMatch(selectors) {
+    for (const selector of selectors) {
+      const candidate = root.querySelector(selector);
+      if (isEnabledFocusableElement(candidate)) {
+        candidate.focus();
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** @param {FocusToken | null} retainedFocus */
   function restoreFocusAfterRender(retainedFocus) {
-    if (state.focusIntent === "drawer-initial") {
-      const close = root.querySelector('[data-action="close-drawer"]');
-      if (isFocusableElement(close)) {
-        close.focus();
-      }
-      state.focusIntent = null;
+    const intent = state.focusIntent;
+    state.focusIntent = null;
+    if (intent === "drawer-initial") {
+      focusFirstMatch(['[data-action="close-drawer"]', '[data-region="drawer"]']);
       return;
     }
-    if (state.focusIntent === "drawer-return") {
-      findFocusToken(state.drawerReturnFocus)?.focus();
+    if (intent === "drawer-confirmation") {
+      focusFirstMatch([
+        '[data-region="drawer"] [data-action="cancel-confirmation"]',
+        '[data-region="drawer"] [data-action="confirm-room-action"]',
+        '[data-region="drawer"] .confirmation-title',
+        '[data-region="drawer"] [data-action="close-drawer"]',
+        '[data-region="drawer"]',
+      ]);
+      return;
+    }
+    if (intent === "drawer-details") {
+      focusFirstMatch([
+        '[data-region="drawer"] [data-action="close-drawer"]',
+        '[data-region="drawer"] [data-action="prepare-room-action"]',
+        '[data-region="drawer"]',
+      ]);
+      return;
+    }
+    if (intent === "drawer-return") {
+      const returned = findFocusToken(state.drawerReturnFocus);
       state.drawerReturnFocus = null;
-      state.focusIntent = null;
+      if (returned !== null) {
+        returned.focus();
+        return;
+      }
+      focusFirstMatch(['[data-action="open-room"]', '[data-heading="main"]', "[data-heading]"]);
       return;
     }
-    findFocusToken(retainedFocus)?.focus();
+    if (intent === "approvals-next") {
+      const preferredId = preferredPendingUserId;
+      preferredPendingUserId = null;
+      const selectors = [];
+      if (preferredId !== null) {
+        selectors.push(`[data-action="approve-user"][data-user-id="${preferredId}"]`);
+      }
+      selectors.push(
+        '[data-action="approve-user"]',
+        '[data-heading="approvals"]',
+        '[data-heading="main"]',
+      );
+      focusFirstMatch(selectors);
+      return;
+    }
+    if (intent === "binding-confirmation") {
+      focusFirstMatch([
+        '[data-action="confirm-linked-user"]',
+        '[data-action="cancel-linked-user"]',
+        '[data-region="binding-confirmation"] h3',
+        '[data-heading="main"]',
+      ]);
+      return;
+    }
+    if (intent === "binding-form") {
+      focusFirstMatch([
+        '[data-form="prepare-linked-user"] select[name="linkedUserId"]',
+        '[data-form="prepare-linked-user"] button[type="submit"]',
+        '[data-heading="main"]',
+      ]);
+      return;
+    }
+    if (intent === "binding-complete") {
+      focusFirstMatch(['[data-heading="approvals"]', '[data-heading="main"]']);
+      return;
+    }
+    if (intent === "activation-form") {
+      focusFirstMatch([
+        '[data-form="activation-grant"] button[type="submit"]',
+        '[data-form="activation-grant"] input[name="note"]',
+        '[data-heading="activation-keys"]',
+        '[data-heading="main"]',
+      ]);
+      return;
+    }
+    const restored = findFocusToken(retainedFocus);
+    if (restored !== null) {
+      restored.focus();
+      return;
+    }
+    if (retainedFocus !== null) {
+      if (state.drawer !== null) {
+        focusFirstMatch([
+          '[data-region="drawer"] [data-action="close-drawer"]',
+          '[data-region="drawer"]',
+        ]);
+      } else {
+        focusFirstMatch(['[data-heading="main"]', "[data-heading]"]);
+      }
+    }
   }
 
   function renderLogin() {
@@ -1539,8 +1840,8 @@ export function createConsoleApp(options) {
     return page;
   }
 
-  function renderSidebar() {
-    const sidebar = node("aside", "console-sidebar");
+  function renderSidebarContent() {
+    const sidebar = documentObject.createDocumentFragment();
     const brand = node("div", "sidebar-brand");
     const icon = documentObject.createElement("img");
     icon.src = "/syncaction-symbol.svg";
@@ -1641,8 +1942,10 @@ export function createConsoleApp(options) {
     const targetUser = activeUsers.find((user) => user.id === state.bindingTargetUserId);
     const confirmation = node("div", "binding-confirmation");
     confirmation.setAttribute("data-region", "binding-confirmation");
+    const confirmationHeading = textNode("h3", "", "确认一次性绑定");
+    confirmationHeading.tabIndex = -1;
     confirmation.append(
-      textNode("h3", "", "确认一次性绑定"),
+      confirmationHeading,
       textNode("p", "", "即将绑定到以下已加载的活跃普通账号："),
     );
     const identity = node("dl", "binding-identity");
@@ -1673,13 +1976,13 @@ export function createConsoleApp(options) {
     return section;
   }
 
-  function renderHeader() {
-    const header = node("header", "console-header");
+  function renderHeaderContent() {
+    const header = documentObject.createDocumentFragment();
     const title = navigation.find(([view]) => view === state.currentView)?.[1] ?? "概览";
-    header.append(
-      textNode("div", "header-context", "超级管理员工作区"),
-      textNode("h1", "header-title", title),
-    );
+    const titleHeading = textNode("h1", "header-title", title);
+    titleHeading.setAttribute("data-heading", "main");
+    titleHeading.tabIndex = -1;
+    header.append(textNode("div", "header-context", "超级管理员工作区"), titleHeading);
     const tools = node("div", "header-tools");
     const status = textNode(
       "span",
@@ -1827,10 +2130,9 @@ export function createConsoleApp(options) {
       return node("div", "");
     }
     const content = node("div", "drawer-content confirmation-view");
-    content.append(
-      textNode("h3", "confirmation-title", confirmation.title),
-      textNode("p", "confirmation-summary", confirmation.summary),
-    );
+    const confirmationTitle = textNode("h3", "confirmation-title", confirmation.title);
+    confirmationTitle.tabIndex = -1;
+    content.append(confirmationTitle, textNode("p", "confirmation-summary", confirmation.summary));
     const impact = documentObject.createElement("ul");
     impact.className = "impact-list";
     for (const line of confirmation.impact) {
@@ -1879,6 +2181,14 @@ function isFocusableElement(value) {
     "focus" in value &&
     typeof (/** @type {{ focus?: unknown }} */ (value).focus) === "function"
   );
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is HTMLElement}
+ */
+function isEnabledFocusableElement(value) {
+  return isFocusableElement(value) && (!("disabled" in value) || value.disabled !== true);
 }
 
 /**

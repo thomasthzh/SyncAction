@@ -1105,3 +1105,332 @@ describe("administrator authentication loss", () => {
     mounted.app.destroy();
   });
 });
+
+describe("administrator live regions, modal inertness, focus fallbacks, and disclosures", () => {
+  it("preserves persistent shell live regions across renders and announces errors, notices, warnings, and filter counts", async () => {
+    let userReadCount = 0;
+    const listUsers = vi.fn(async (filters: { status?: string }) => {
+      if (filters.status === "PENDING") return { users: [pendingUserA] };
+      userReadCount += 1;
+      if (userReadCount === 2) {
+        throw new AdminApiError("ADMIN_RESPONSE_INVALID", 502, "refresh-request");
+      }
+      return { users: [activeUserA, activeUserB, pendingUserA] };
+    });
+    const listRooms = vi.fn(async () => ({
+      rooms: [
+        activeRoom,
+        {
+          ...activeRoom,
+          roomId: "room-deleted",
+          name: "已归档房间",
+          lifecycle: "DELETED" as const,
+          quotaClass: "ORDINARY" as const,
+        },
+      ],
+    }));
+    const api = createApi({
+      listUsers,
+      listRooms,
+      approveUser: vi.fn(async () => undefined),
+      me: vi.fn(async () => principal(null)),
+    });
+    const mounted = await mountConsole(api);
+
+    const shellNode = mounted.root.querySelector(".console-shell");
+    const alertNode = mounted.root.querySelector('[data-live-region="alert"]');
+    const statusNode = mounted.root.querySelector('[data-live-region="status"]');
+    expect(shellNode).not.toBeNull();
+    expect(alertNode?.getAttribute("role")).toBe("alert");
+    expect(statusNode?.getAttribute("role")).toBe("status");
+    expect(statusNode?.getAttribute("aria-live")).toBe("polite");
+
+    // Trigger notice + refresh warning via approval whose follow-up projection fails.
+    click(mounted.window, queryButton(mounted.root, "approve-user", pendingUserA.id));
+    await flushTasks();
+    await flushTasks();
+    expect(mounted.root.querySelector(".console-shell")).toBe(shellNode);
+    expect(mounted.root.querySelector('[data-live-region="status"]')).toBe(statusNode);
+    expect(statusNode?.textContent).toContain("账号已批准");
+    expect(statusNode?.textContent).toContain("操作已完成");
+
+    // Trigger an error via invalid linked-user binding submit.
+    const form = mounted.root.querySelector(
+      '[data-form="prepare-linked-user"]',
+    ) as HTMLFormElement | null;
+    submit(mounted.window, form);
+    await flushTasks();
+    expect(mounted.root.querySelector('[data-live-region="alert"]')).toBe(alertNode);
+    expect(alertNode?.textContent).toContain("请选择已加载的活跃普通账号");
+    expect(mounted.root.querySelectorAll('[role="alert"]')).toHaveLength(1);
+
+    // Filter rooms and verify polite live region announces updated result count.
+    click(mounted.window, mounted.root.querySelector('[data-nav-view="rooms"]'));
+    const roomLifecycle = mounted.root.querySelector(
+      '[data-filter="room-lifecycle"]',
+    ) as HTMLSelectElement | null;
+    expect(roomLifecycle).not.toBeNull();
+    if (roomLifecycle !== null) {
+      roomLifecycle.value = "DELETED";
+      roomLifecycle.dispatchEvent(
+        new mounted.window.Event("change", { bubbles: true }) as unknown as Event,
+      );
+    }
+    expect(mounted.root.querySelector('[data-live-region="status"]')).toBe(statusNode);
+    expect(statusNode?.textContent).toContain("当前显示 1 个房间");
+
+    // Filter users and verify polite live region announces updated result count.
+    click(mounted.window, mounted.root.querySelector('[data-nav-view="users"]'));
+    const userQuery = mounted.root.querySelector(
+      '[data-filter="user-query"]',
+    ) as HTMLInputElement | null;
+    expect(userQuery).not.toBeNull();
+    if (userQuery !== null) {
+      userQuery.value = "active-alpha";
+      userQuery.dispatchEvent(
+        new mounted.window.Event("change", { bubbles: true }) as unknown as Event,
+      );
+    }
+    expect(mounted.root.querySelector('[data-live-region="status"]')).toBe(statusNode);
+    expect(statusNode?.textContent).toContain("当前显示 1 个账号");
+
+    mounted.app.destroy();
+  });
+
+  it("marks sidebar and main inert while a drawer is open and traps Tab from dialog container or outside", async () => {
+    const api = createApi({
+      listUsers: vi.fn(async () => ({ users: [activeUserA, activeUserB] })),
+      listRooms: vi.fn(async () => ({ rooms: [activeRoom] })),
+      listRoomMembers: vi.fn(async () => ({ members: roomMembers })),
+    });
+    const mounted = await mountConsole(api);
+    const sidebar = mounted.root.querySelector(".console-sidebar") as HTMLElement | null;
+    const main = mounted.root.querySelector(".console-main") as HTMLElement | null;
+    expect(sidebar?.hasAttribute("inert")).toBe(false);
+    expect(main?.hasAttribute("inert")).toBe(false);
+
+    click(mounted.window, queryButton(mounted.root, "open-room", activeRoom.roomId));
+    await flushTasks();
+
+    expect(sidebar?.hasAttribute("inert")).toBe(true);
+    expect(sidebar?.getAttribute("aria-hidden")).toBe("true");
+    expect(main?.hasAttribute("inert")).toBe(true);
+    expect(main?.getAttribute("aria-hidden")).toBe("true");
+
+    const dialog = mounted.root.querySelector('[data-region="drawer"]') as HTMLElement | null;
+    const focusable = [
+      ...(dialog?.querySelectorAll("button:not(:disabled), select:not(:disabled)") ?? []),
+    ] as HTMLElement[];
+    const first = focusable[0];
+    const last = focusable.at(-1);
+    expect(first).toBeDefined();
+    expect(last).toBeDefined();
+
+    // Focus sits on the dialog container (tabindex=-1): Tab -> first, Shift+Tab -> last.
+    dialog?.focus();
+    expect(mounted.window.document.activeElement).toBe(dialog);
+    dialog?.dispatchEvent(
+      new mounted.window.KeyboardEvent("keydown", {
+        key: "Tab",
+        bubbles: true,
+        cancelable: true,
+      }) as unknown as Event,
+    );
+    expect(mounted.window.document.activeElement).toBe(first);
+
+    dialog?.focus();
+    dialog?.dispatchEvent(
+      new mounted.window.KeyboardEvent("keydown", {
+        key: "Tab",
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }) as unknown as Event,
+    );
+    expect(mounted.window.document.activeElement).toBe(last);
+
+    // Focus falls outside the drawer (e.g. document.body): Tab -> first, Shift+Tab -> last.
+    mounted.window.document.body.focus();
+    mounted.window.document.body.dispatchEvent(
+      new mounted.window.KeyboardEvent("keydown", {
+        key: "Tab",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(mounted.window.document.activeElement).toBe(first);
+
+    mounted.window.document.body.focus();
+    mounted.window.document.body.dispatchEvent(
+      new mounted.window.KeyboardEvent("keydown", {
+        key: "Tab",
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(mounted.window.document.activeElement).toBe(last);
+
+    click(mounted.window, mounted.root.querySelector('[data-action="close-drawer"]'));
+    await flushTasks();
+    expect(sidebar?.hasAttribute("inert")).toBe(false);
+    expect(sidebar?.hasAttribute("aria-hidden")).toBe(false);
+    expect(main?.hasAttribute("inert")).toBe(false);
+    expect(main?.hasAttribute("aria-hidden")).toBe(false);
+
+    mounted.app.destroy();
+  });
+
+  it("moves focus deterministically without dropping to document.body across destructive and disappearing actions", async () => {
+    const pending = [pendingUserA, pendingUserB];
+    const createdGrant = {
+      id: "grant-focus",
+      note: "Focus test",
+      keyTail: "12345678",
+      status: "ACTIVE" as const,
+      account: null,
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      usedAt: null,
+      revokedAt: null,
+      createdAt: "2026-10-25T00:00:00.000Z",
+    };
+    const api = createApi({
+      me: vi.fn(async () => principal(null)),
+      listUsers: vi.fn(async (filters: { status?: string }) =>
+        filters.status === "PENDING"
+          ? { users: [...pending], total: pending.length }
+          : { users: [activeUserA, ...pending], total: 1 + pending.length },
+      ),
+      approveUser: vi.fn(async (userId: string) => {
+        const index = pending.findIndex((user) => user.id === userId);
+        if (index !== -1) pending.splice(index, 1);
+      }),
+      listActivationGrants: vi.fn(async () => ({ grants: [] })),
+      createActivationGrant: vi.fn(async () => ({
+        activationKey: "sak_focus_test_key",
+        grant: createdGrant,
+      })),
+    });
+    const mounted = await mountConsole(api);
+
+    // 1. prepare-room-action and cancel-confirmation inside drawer
+    click(mounted.window, queryButton(mounted.root, "open-room", activeRoom.roomId));
+    await flushTasks();
+    const prepareDelete = mounted.root.querySelector(
+      '[data-action="prepare-room-action"][data-room-action="soft-delete"]',
+    ) as HTMLButtonElement | null;
+    prepareDelete?.focus();
+    click(mounted.window, prepareDelete);
+    expect(mounted.window.document.activeElement).toBe(
+      mounted.root.querySelector('[data-action="cancel-confirmation"]'),
+    );
+
+    const cancelConfirmation = mounted.root.querySelector(
+      '[data-action="cancel-confirmation"]',
+    ) as HTMLButtonElement | null;
+    click(mounted.window, cancelConfirmation);
+    expect(mounted.window.document.activeElement).toBe(
+      mounted.root.querySelector('[data-action="close-drawer"]'),
+    );
+    click(mounted.window, mounted.root.querySelector('[data-action="close-drawer"]'));
+
+    // 2. approve-user moves focus to next pending approve button, then approvals heading
+    const firstApprove = queryButton(mounted.root, "approve-user", pendingUserA.id);
+    firstApprove.focus();
+    click(mounted.window, firstApprove);
+    await flushTasks();
+    await flushTasks();
+    expect(mounted.window.document.activeElement).toBe(
+      queryButton(mounted.root, "approve-user", pendingUserB.id),
+    );
+
+    const lastApprove = queryButton(mounted.root, "approve-user", pendingUserB.id);
+    click(mounted.window, lastApprove);
+    await flushTasks();
+    await flushTasks();
+    const approvalsHeading = mounted.root.querySelector('[data-heading="approvals"]');
+    expect(approvalsHeading?.getAttribute("tabindex")).toBe("-1");
+    expect(mounted.window.document.activeElement).toBe(approvalsHeading);
+
+    // 3. prepare-linked-user moves focus to confirm-linked-user button
+    const bindingForm = mounted.root.querySelector(
+      '[data-form="prepare-linked-user"]',
+    ) as HTMLFormElement | null;
+    const bindingSelect = bindingForm?.querySelector(
+      'select[name="linkedUserId"]',
+    ) as HTMLSelectElement | null;
+    if (bindingSelect !== null) {
+      bindingSelect.value = activeUserA.id;
+    }
+    const prepareBindingButton = bindingForm?.querySelector(
+      'button[type="submit"]',
+    ) as HTMLButtonElement | null;
+    prepareBindingButton?.focus();
+    submit(mounted.window, bindingForm);
+    expect(mounted.window.document.activeElement).toBe(
+      mounted.root.querySelector('[data-action="confirm-linked-user"]'),
+    );
+
+    // 4. dismiss-activation-key moves focus to activation form submit button
+    click(mounted.window, mounted.root.querySelector('[data-nav-view="activation-keys"]'));
+    setInput(mounted.root, "note", "Focus test");
+    submit(mounted.window, mounted.root.querySelector('[data-form="activation-grant"]'));
+    await flushTasks();
+    const dismissButton = mounted.root.querySelector(
+      '[data-action="dismiss-activation-key"]',
+    ) as HTMLButtonElement | null;
+    dismissButton?.focus();
+    click(mounted.window, dismissButton);
+    expect(mounted.window.document.activeElement).toBe(
+      mounted.root.querySelector('[data-form="activation-grant"] button[type="submit"]'),
+    );
+
+    mounted.app.destroy();
+  });
+
+  it("exposes aria-expanded and aria-controls on view-devices buttons and collapses on repeat activation", async () => {
+    const listUserDevices = vi.fn(async () => ({
+      devices: [
+        {
+          deviceId: "device-alpha",
+          activeSessionCount: 2,
+          lastRotatedAt: "2026-10-01T00:00:00.000Z",
+        },
+      ],
+    }));
+    const api = createApi({
+      listUsers: vi.fn(async () => ({ users: [activeUserA, activeUserB] })),
+      listUserDevices,
+    });
+    const mounted = await mountConsole(api);
+
+    click(mounted.window, mounted.root.querySelector('[data-nav-view="users"]'));
+    let viewButton = queryButton(mounted.root, "view-devices", activeUserA.id);
+    const controlsId = viewButton.getAttribute("aria-controls");
+    expect(viewButton.getAttribute("aria-expanded")).toBe("false");
+    expect(controlsId).toBe(`user-devices-${activeUserA.id}`);
+    expect(mounted.root.querySelector(`#${controlsId}`)).toBeNull();
+
+    viewButton.focus();
+    click(mounted.window, viewButton);
+    await flushTasks();
+
+    viewButton = queryButton(mounted.root, "view-devices", activeUserA.id);
+    expect(viewButton.getAttribute("aria-expanded")).toBe("true");
+    expect(mounted.root.querySelector(`#${controlsId}`)?.textContent).toContain("device-alpha");
+    expect(mounted.window.document.activeElement).toBe(viewButton);
+    expect(listUserDevices).toHaveBeenCalledTimes(1);
+
+    // Second click collapses the detail row without refetching.
+    click(mounted.window, viewButton);
+    await flushTasks();
+    viewButton = queryButton(mounted.root, "view-devices", activeUserA.id);
+    expect(mounted.app.getState().selectedUserId).toBeNull();
+    expect(viewButton.getAttribute("aria-expanded")).toBe("false");
+    expect(mounted.root.querySelector(`#${controlsId}`)).toBeNull();
+    expect(mounted.window.document.activeElement).toBe(viewButton);
+    expect(listUserDevices).toHaveBeenCalledTimes(1);
+
+    mounted.app.destroy();
+  });
+});

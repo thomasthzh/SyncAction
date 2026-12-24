@@ -169,7 +169,6 @@ export function createConsoleDom(documentObject) {
    */
   function messageBanner(message, tone) {
     const banner = textNode("div", "message-banner", message);
-    banner.setAttribute("role", tone === "danger" ? "alert" : "status");
     banner.setAttribute("data-tone", tone);
     return banner;
   }

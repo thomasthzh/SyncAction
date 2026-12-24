@@ -13,9 +13,14 @@ const dateFormatter = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", ti
 /** @typedef {import("./app.js").ActivationGrant} ActivationGrant */
 /**
  * Stateless task presentation. Commands and request lifetime stay in the app.
- * @param {{ state: import("./app.js").ConsoleState; document: Document; dom: ReturnType<typeof import("./dom.js").createConsoleDom> }} options
+ * @param {{
+ *   state: import("./app.js").ConsoleState;
+ *   document: Document;
+ *   dom: ReturnType<typeof import("./dom.js").createConsoleDom>;
+ *   onResultCount?: (scope: "rooms" | "users", text: string) => void;
+ * }} options
  */
-export function createWorkspaceViews({ state, document: documentObject, dom }) {
+export function createWorkspaceViews({ state, document: documentObject, dom, onResultCount }) {
   const {
     sectionHeading,
     panel,
@@ -61,6 +66,11 @@ export function createWorkspaceViews({ state, document: documentObject, dom }) {
     }
     const grid = node("div", "overview-grid");
     const approvals = panel("待审批账号", "按已加载账号的注册时间排序");
+    const approvalsHeading = approvals.querySelector("h3");
+    if (approvalsHeading !== null) {
+      approvalsHeading.setAttribute("data-heading", "approvals");
+      approvalsHeading.tabIndex = -1;
+    }
     approvals.append(renderPendingUsers());
     const capacity = panel("正在协作的房间", "已加载的活跃房间");
     capacity.append(renderRoomCapacity());
@@ -110,9 +120,16 @@ export function createWorkspaceViews({ state, document: documentObject, dom }) {
 
   function renderActivationKeys() {
     const fragment = documentObject.createDocumentFragment();
-    fragment.append(
-      sectionHeading("账户密钥", "创建一次性激活凭据，并查看密钥与最终账户之间的对应关系"),
+    const heading = sectionHeading(
+      "账户密钥",
+      "创建一次性激活凭据，并查看密钥与最终账户之间的对应关系",
     );
+    const headingTitle = heading.querySelector("h2");
+    if (headingTitle !== null) {
+      headingTitle.setAttribute("data-heading", "activation-keys");
+      headingTitle.tabIndex = -1;
+    }
+    fragment.append(heading);
     const layout = node("div", "activation-layout");
     const createPanel = panel("创建密钥", "有效期 7 天；备注用于区分接收者或设备");
     const form = documentObject.createElement("form");
@@ -280,13 +297,9 @@ export function createWorkspaceViews({ state, document: documentObject, dom }) {
     );
     fragment.append(toolbar);
     const selected = selectRooms(state.rooms, state.roomFilters);
-    fragment.append(
-      textNode(
-        "p",
-        "result-count",
-        `当前显示 ${selected.length} 个房间 · 已加载 ${state.rooms.length} 个（最多 200）`,
-      ),
-    );
+    const countText = `当前显示 ${selected.length} 个房间 · 已加载 ${state.rooms.length} 个（最多 200）`;
+    fragment.append(textNode("p", "result-count", countText));
+    onResultCount?.("rooms", countText);
     const table = baseTable(["房间", "所有者", "成员", "打开标签", "配额", "状态", "操作"]);
     const body = tableBody(table);
     for (const room of selected) {
@@ -340,13 +353,9 @@ export function createWorkspaceViews({ state, document: documentObject, dom }) {
     );
     fragment.append(toolbar);
     const selected = selectUsers(state.users, state.userFilters);
-    fragment.append(
-      textNode(
-        "p",
-        "result-count",
-        `当前显示 ${selected.length} 个账号 · 已加载 ${state.users.length} 个（最多 200）`,
-      ),
-    );
+    const countText = `当前显示 ${selected.length} 个账号 · 已加载 ${state.users.length} 个（最多 200）`;
+    fragment.append(textNode("p", "result-count", countText));
+    onResultCount?.("users", countText);
     const table = baseTable(["账号", "显示名称", "状态", "密码重置", "设备"]);
     const body = tableBody(table);
     for (const user of selected) {
@@ -355,13 +364,19 @@ export function createWorkspaceViews({ state, document: documentObject, dom }) {
       appendCell(row, presentName(user.displayName, 26), "truncate");
       appendPillCell(row, userStatusLabel(user.status), statusTone(user.status));
       appendCell(row, user.passwordResetRequired ? "需要" : "否");
+      const isExpanded = state.selectedUserId === user.id;
+      const detailId = `user-devices-${user.id}`;
       const cell = row.insertCell();
       const button = actionButton("查看设备", "quiet");
       button.setAttribute("data-action", "view-devices");
       button.setAttribute("data-user-id", user.id);
+      button.setAttribute("aria-expanded", String(isExpanded));
+      button.setAttribute("aria-controls", detailId);
       cell.append(button);
-      if (state.selectedUserId === user.id) {
+      if (isExpanded) {
         const detailRow = body.insertRow();
+        detailRow.id = detailId;
+        detailRow.setAttribute("data-region", "user-devices");
         const detailCell = detailRow.insertCell();
         detailCell.colSpan = 5;
         detailCell.append(renderDevices(state.devicesByUserId.get(user.id) ?? []));
