@@ -1,5 +1,10 @@
 import { createDatabase, migrateToLatest } from "@syncaction/database";
-import { AccountService, AdminService, createAccessTokenCodec } from "@syncaction/identity";
+import {
+  AccountService,
+  AdminService,
+  createAccessTokenCodec,
+  IdentityRevocationEventBus,
+} from "@syncaction/identity";
 import { buildPublicApp } from "@syncaction/server/app";
 import { RoomService } from "@syncaction/rooms";
 import { RoomSequencer } from "@syncaction/sync";
@@ -57,16 +62,19 @@ beforeAll(async () => {
     }),
     now,
   });
+  const revocationEvents = new IdentityRevocationEventBus();
   administrators = new AdminService({
     db,
     totpEncryptionKey: new Uint8Array(32).fill(41),
     now,
+    revocationEvents,
   });
   const rooms = new RoomService({ db, now });
   app = await buildPublicApp({
     db,
     accounts,
     rooms,
+    revocationEvents,
     sequencer: new RoomSequencer({ db, now }),
     annotationHmacKey: new Uint8Array(32).fill(23),
     authRateLimitMax: 100,

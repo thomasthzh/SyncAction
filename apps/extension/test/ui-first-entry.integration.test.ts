@@ -3,7 +3,12 @@
 import { randomUUID } from "node:crypto";
 import { h } from "preact";
 import { createDatabase, migrateToLatest } from "@syncaction/database";
-import { AccountService, AdminService, createAccessTokenCodec } from "@syncaction/identity";
+import {
+  AccountService,
+  AdminService,
+  createAccessTokenCodec,
+  IdentityRevocationEventBus,
+} from "@syncaction/identity";
 import { RoomService } from "@syncaction/rooms";
 import { buildPublicApp } from "@syncaction/server/app";
 import { RoomSequencer } from "@syncaction/sync";
@@ -119,11 +124,17 @@ beforeAll(async () => {
       secret: new Uint8Array(32).fill(57),
     }),
   });
-  admins = new AdminService({ db, totpEncryptionKey: new Uint8Array(32).fill(59) });
+  const revocationEvents = new IdentityRevocationEventBus();
+  admins = new AdminService({
+    db,
+    totpEncryptionKey: new Uint8Array(32).fill(59),
+    revocationEvents,
+  });
   http = await buildPublicApp({
     db,
     accounts,
     rooms: new RoomService({ db }),
+    revocationEvents,
     sequencer: new RoomSequencer({ db }),
     annotationHmacKey: new Uint8Array(32).fill(61),
     authRateLimitMax: 100,

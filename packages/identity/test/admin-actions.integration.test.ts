@@ -2,6 +2,7 @@ import { createDatabase, migrateToLatest } from "@syncaction/database";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { AccountService } from "../src/account-service.js";
 import { AdminService } from "../src/admin-service.js";
+import { IdentityRevocationEventBus } from "../src/revocation-events.js";
 import { createAccessTokenCodec } from "../src/tokens.js";
 
 const connectionString = process.env.TEST_DATABASE_URL;
@@ -33,6 +34,7 @@ beforeAll(async () => {
     db,
     totpEncryptionKey: new Uint8Array(32).fill(11),
     now: () => currentTime,
+    revocationEvents: new IdentityRevocationEventBus(),
   });
 });
 

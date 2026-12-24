@@ -13,7 +13,11 @@ import {
 } from "@syncaction/browser-sync";
 import { createDatabase, migrateToLatest } from "@syncaction/database";
 import { applyCommittedOperation, createEmptyRoomState, type RoomState } from "@syncaction/domain";
-import { AccountService, createAccessTokenCodec } from "@syncaction/identity";
+import {
+  AccountService,
+  createAccessTokenCodec,
+  IdentityRevocationEventBus,
+} from "@syncaction/identity";
 import {
   CommittedOperationSchema,
   OperationAckSchema,
@@ -786,6 +790,7 @@ describe("two-client browser capacity safety through the live sequencer", () => 
       db,
       accounts,
       rooms,
+      revocationEvents: new IdentityRevocationEventBus(),
       sequencer,
       annotationHmacKey: new Uint8Array(32).fill(23),
       operationRateLimitMax: 1_000,

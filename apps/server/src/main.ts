@@ -1,5 +1,9 @@
 import { createDatabase, migrateToLatest } from "@syncaction/database";
-import { AccountService, createAccessTokenCodec } from "@syncaction/identity";
+import {
+  AccountService,
+  createAccessTokenCodec,
+  PostgresIdentityRevocationRelay,
+} from "@syncaction/identity";
 import { NotificationService, RoomProductEventBus, RoomService } from "@syncaction/rooms";
 import { RoomSequencer } from "@syncaction/sync";
 import { buildPublicApp } from "./app.js";
@@ -7,6 +11,7 @@ import { parsePublicServerConfig } from "./config.js";
 
 const config = parsePublicServerConfig(process.env);
 const db = createDatabase(config.databaseUrl);
+let revocationEvents: PostgresIdentityRevocationRelay | undefined;
 
 try {
   await migrateToLatest(db);
@@ -19,6 +24,11 @@ try {
     }),
   });
   const productEvents = new RoomProductEventBus();
+  revocationEvents = new PostgresIdentityRevocationRelay({
+    db,
+    connectionString: config.databaseUrl,
+  });
+  await revocationEvents.start();
   const notifications = new NotificationService({
     db,
     events: productEvents,
@@ -34,6 +44,7 @@ try {
     accounts,
     rooms,
     productEvents,
+    revocationEvents,
     notifications,
     sequencer,
     annotationHmacKey: config.annotationHmacKey,
@@ -46,12 +57,14 @@ try {
     shuttingDown = true;
     app.log.info({ signal }, "Stopping public service");
     await app.close();
+    await revocationEvents?.close();
     await db.destroy();
   };
   process.once("SIGINT", () => void shutdown("SIGINT"));
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
   await app.listen({ host: config.host, port: config.port });
 } catch (cause) {
+  await revocationEvents?.close();
   await db.destroy();
   throw cause;
 }

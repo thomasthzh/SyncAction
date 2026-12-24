@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { createDatabase, migrateToLatest } from "@syncaction/database";
-import { AccountService, createAccessTokenCodec } from "@syncaction/identity";
+import {
+  AccountService,
+  AdminService,
+  createAccessTokenCodec,
+  IdentityRevocationEventBus,
+  PostgresIdentityRevocationPublisher,
+  PostgresIdentityRevocationRelay,
+  type IdentityRevocationEvent,
+} from "@syncaction/identity";
 import {
   AnnotationAckSchema,
   AnnotationAckV2Schema,
@@ -95,7 +103,7 @@ import type { FastifyInstance } from "fastify";
 import { io, type Socket } from "socket.io-client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildPublicApp } from "../src/app.js";
-import { SYNC_SOCKET_CONNECTION_OPTIONS } from "../src/sync-socket.js";
+import { attachSyncSocket, SYNC_SOCKET_CONNECTION_OPTIONS } from "../src/sync-socket.js";
 
 const connectionString = process.env.TEST_DATABASE_URL;
 if (connectionString === undefined) {
@@ -214,6 +222,8 @@ interface ActiveSession {
 
 let db: ReturnType<typeof createDatabase>;
 let accounts: AccountService;
+let administrators: AdminService;
+let revocationEvents: IdentityRevocationEventBus;
 let rooms: RoomService;
 let notifications: NotificationService;
 let productEvents: RoomProductEventBus;
@@ -268,6 +278,13 @@ beforeAll(async () => {
     }),
     now: () => now,
   });
+  revocationEvents = new IdentityRevocationEventBus();
+  administrators = new AdminService({
+    db,
+    totpEncryptionKey: new Uint8Array(32).fill(41),
+    now: () => now,
+    revocationEvents,
+  });
   productEvents = new RoomProductEventBus();
   notifications = new NotificationService({
     db,
@@ -287,6 +304,7 @@ beforeAll(async () => {
     rooms,
     notifications,
     productEvents,
+    revocationEvents,
     sequencer,
     annotationHmacKey,
     now: () => now,
@@ -316,6 +334,7 @@ beforeEach(async () => {
   sockets.clear();
   await db.deleteFrom("notifications").execute();
   await db.deleteFrom("rooms").execute();
+  await db.deleteFrom("administrators").execute();
   await db.deleteFrom("users").execute();
 });
 
@@ -1573,6 +1592,7 @@ describe("authenticated room socket transport", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer,
       annotationHmacKey,
       now: () => now,
@@ -1626,6 +1646,7 @@ describe("authenticated room socket transport", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer,
       annotationHmacKey,
       now: () => now,
@@ -2365,6 +2386,7 @@ describe("authenticated room socket transport", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer: new RoomSequencer({ db, now: () => now }),
       annotationHmacKey,
       now: () => now,
@@ -2939,6 +2961,7 @@ describe("authenticated room socket transport", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer: limitedSequencer,
       annotationHmacKey,
       now: () => now,
@@ -3134,6 +3157,7 @@ describe("authenticated room socket transport", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer: new RoomSequencer({ db, now: () => now }),
       annotationHmacKey,
       now: () => now,
@@ -3201,6 +3225,888 @@ describe("authenticated room socket transport", () => {
         .where("roomId", "=", room.id)
         .executeTakeFirstOrThrow(),
     ).toEqual({ count: 0 });
+  });
+
+  it("evicts removed members on DELETE /v1/rooms/:roomId/members/:userId without disrupting remaining members", async () => {
+    const owner = await createActiveSession("evict-remove-owner");
+    const removedMember = await createActiveSession("evict-remove-member");
+    const bystander = await createActiveSession("evict-remove-bystander");
+    const room = await createSharedRoom(owner, removedMember);
+    const bystanderInvite = await rooms.inviteByUsername({
+      actorUserId: owner.userId,
+      roomId: room.id,
+      username: bystander.username,
+    });
+    await rooms.acceptInvitation({
+      actorUserId: bystander.userId,
+      invitationId: bystanderInvite.id,
+    });
+
+    const ownerSocket = createSocket(owner.accessToken, baseUrl, 2);
+    const removedSocket = createSocket(removedMember.accessToken, baseUrl, 2);
+    const bystanderSocket = createSocket(bystander.accessToken, baseUrl, 2);
+    await Promise.all([connect(ownerSocket), connect(removedSocket), connect(bystanderSocket)]);
+    await Promise.all([
+      ownerSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      removedSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      bystanderSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+    ]);
+
+    const initialTab = createEnvelope(owner, room.id, 0, "https://example.com/shared-doc");
+    await ownerSocket.timeout(3_000).emitWithAck("operation.submit", initialTab);
+    const logicalTabId = initialTab.operation.logicalTabId;
+
+    await Promise.all([
+      ownerSocket
+        .timeout(3_000)
+        .emitWithAck(
+          "presence.update.v2",
+          createPresenceV2Update(room.id, logicalTabId, "https://example.com/shared-doc", 1),
+        ),
+      removedSocket
+        .timeout(3_000)
+        .emitWithAck(
+          "presence.update.v2",
+          createPresenceV2Update(room.id, logicalTabId, "https://example.com/shared-doc", 1),
+        ),
+      bystanderSocket
+        .timeout(3_000)
+        .emitWithAck(
+          "presence.update.v2",
+          createPresenceV2Update(room.id, logicalTabId, "https://example.com/shared-doc", 1),
+        ),
+    ]);
+
+    const identity = {
+      roomId: room.id,
+      logicalTabId,
+      documentRevision: { roomEpoch: 0, tabUpdatedAtSeq: 1 },
+      frameKey: "top" as const,
+    };
+    const annotationSnapshot = AnnotationSnapshotV2MessageSchema.parse(
+      await ownerSocket.timeout(3_000).emitWithAck(
+        "annotation.sync",
+        AnnotationSyncRequestSchema.parse({
+          protocolVersion: 1,
+          ...identity,
+          lastAnnotationSeq: 0,
+          hasConfirmedSnapshot: false,
+        }),
+      ),
+    );
+
+    const removedRoomEvent = nextRoomEvent(
+      removedSocket,
+      (event) => event.kind === "ROOM_MEMBER_REMOVED",
+    );
+    const bystanderRoomEvent = nextRoomEvent(
+      bystanderSocket,
+      (event) => event.kind === "ROOM_MEMBER_REMOVED",
+    );
+    const removedNotification = nextNotification(
+      removedSocket,
+      (notification) => notification.type === "ROOM_MEMBER_REMOVED",
+    );
+
+    const deleteResponse = await app.inject({
+      method: "DELETE",
+      url: `/v1/rooms/${room.id}/members/${removedMember.userId}`,
+      headers: { authorization: `Bearer ${owner.accessToken}` },
+    });
+    expect(deleteResponse.statusCode).toBe(204);
+    await expect(removedRoomEvent).resolves.toMatchObject({
+      kind: "ROOM_MEMBER_REMOVED",
+      userId: removedMember.userId,
+    });
+    await expect(bystanderRoomEvent).resolves.toMatchObject({
+      kind: "ROOM_MEMBER_REMOVED",
+      userId: removedMember.userId,
+    });
+    await expect(removedNotification).resolves.toMatchObject({
+      type: "ROOM_MEMBER_REMOVED",
+    });
+
+    await settleSocketDelivery();
+
+    const leakedOps: CommittedOperation[] = [];
+    const leakedPresence: PresenceDeltaMessage[] = [];
+    const leakedAnnotations: AnnotationCommittedOperationV2[] = [];
+    const leakedDanmaku: DanmakuEventMessage[] = [];
+    removedSocket.on("op.committed", (op) => leakedOps.push(op));
+    removedSocket.on("presence.delta.v2", (delta) => leakedPresence.push(delta));
+    removedSocket.on("annotation.committed.v2", (op) => leakedAnnotations.push(op));
+    removedSocket.on("danmaku.event", (event) => leakedDanmaku.push(event));
+
+    const markerUrl = "https://example.com/private-after-removal";
+    const bystanderOp = new Promise<CommittedOperation>((resolve) =>
+      bystanderSocket.once("op.committed", resolve),
+    );
+    await ownerSocket
+      .timeout(3_000)
+      .emitWithAck("operation.submit", createEnvelope(owner, room.id, 1, markerUrl));
+    await expect(bystanderOp).resolves.toMatchObject({
+      operation: expect.objectContaining({ url: markerUrl }),
+    });
+
+    const bystanderPresence = nextPresenceDelta(bystanderSocket);
+    await ownerSocket
+      .timeout(3_000)
+      .emitWithAck(
+        "presence.update.v2",
+        createPresenceV2Update(room.id, logicalTabId, "https://example.com/shared-doc?v=2", 1),
+      );
+    await expect(bystanderPresence).resolves.toMatchObject({ roomId: room.id });
+
+    const bystanderAnnotation = nextAnnotationV2Committed(bystanderSocket);
+    await ownerSocket.timeout(3_000).emitWithAck(
+      "annotation.submit.v2",
+      AnnotationSubmitV2Schema.parse({
+        type: "annotation.submit.v2",
+        protocolVersion: 1,
+        clientOpId: randomUUID(),
+        ...identity,
+        pageKey: annotationSnapshot.pageKey,
+        baseAnnotationSeq: 0,
+        operation: AnnotationOperationV2Schema.parse({
+          type: "stroke.create",
+          stroke: {
+            strokeId: randomUUID(),
+            frameKey: "top",
+            anchor: {
+              type: "document",
+              layoutSignature: { widthCssPx: 1_440, heightCssPx: 5_000 },
+            },
+            points: [
+              { x: 0.1, y: 0.2, pressure: 0.5 },
+              { x: 0.3, y: 0.4, pressure: 0.6 },
+            ],
+            rgb: { r: 31, g: 140, b: 255 },
+            width: 4,
+            contentSignature: { signatureVersion: 1, digest: "A".repeat(43) },
+          },
+        }),
+      }),
+    );
+    await expect(bystanderAnnotation).resolves.toMatchObject({ roomId: room.id, annotationSeq: 1 });
+
+    const bystanderDanmaku = nextDanmakuEvent(bystanderSocket);
+    await ownerSocket.timeout(3_000).emitWithAck(
+      "danmaku.send",
+      DanmakuSendSchema.parse({
+        type: "danmaku.send",
+        protocolVersion: 1,
+        messageId: randomUUID(),
+        ...identity,
+        text: "private after removal",
+      }),
+    );
+    await expect(bystanderDanmaku).resolves.toMatchObject({ text: "private after removal" });
+
+    await settleSocketDelivery();
+    expect(leakedOps).toEqual([]);
+    expect(leakedPresence).toEqual([]);
+    expect(leakedAnnotations).toEqual([]);
+    expect(leakedDanmaku).toEqual([]);
+
+    expect(
+      await removedSocket
+        .timeout(3_000)
+        .emitWithAck(
+          "operation.submit",
+          createEnvelope(removedMember, room.id, 2, "https://example.com/rejected"),
+        ),
+    ).toMatchObject({ type: "sync.error", code: "ROOM_NOT_FOUND" });
+  });
+
+  it("evicts departing members on DELETE /v1/rooms/:roomId/members/me", async () => {
+    const owner = await createActiveSession("evict-leave-owner");
+    const member = await createActiveSession("evict-leave-member");
+    const room = await createSharedRoom(owner, member);
+
+    const ownerSocket = createSocket(owner.accessToken, baseUrl, 2);
+    const memberSocket = createSocket(member.accessToken, baseUrl, 2);
+    await Promise.all([connect(ownerSocket), connect(memberSocket)]);
+    await Promise.all([
+      ownerSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      memberSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+    ]);
+
+    const initialTab = createEnvelope(owner, room.id, 0, "https://example.com/leave-doc");
+    await ownerSocket.timeout(3_000).emitWithAck("operation.submit", initialTab);
+    const logicalTabId = initialTab.operation.logicalTabId;
+    await ownerSocket
+      .timeout(3_000)
+      .emitWithAck(
+        "presence.update.v2",
+        createPresenceV2Update(room.id, logicalTabId, "https://example.com/leave-doc", 1),
+      );
+    const identity = {
+      roomId: room.id,
+      logicalTabId,
+      documentRevision: { roomEpoch: 0, tabUpdatedAtSeq: 1 },
+      frameKey: "top" as const,
+    };
+    const annotationSnapshot = AnnotationSnapshotV2MessageSchema.parse(
+      await ownerSocket.timeout(3_000).emitWithAck(
+        "annotation.sync",
+        AnnotationSyncRequestSchema.parse({
+          protocolVersion: 1,
+          ...identity,
+          lastAnnotationSeq: 0,
+          hasConfirmedSnapshot: false,
+        }),
+      ),
+    );
+
+    const ownerLeftEvent = nextRoomEvent(ownerSocket, (event) => event.kind === "ROOM_MEMBER_LEFT");
+    const leaveResponse = await app.inject({
+      method: "DELETE",
+      url: `/v1/rooms/${room.id}/members/me`,
+      headers: { authorization: `Bearer ${member.accessToken}` },
+    });
+    expect(leaveResponse.statusCode).toBe(204);
+    await expect(ownerLeftEvent).resolves.toMatchObject({
+      kind: "ROOM_MEMBER_LEFT",
+      userId: member.userId,
+    });
+
+    await settleSocketDelivery();
+
+    const leakedOps: CommittedOperation[] = [];
+    const leakedPresence: PresenceDeltaMessage[] = [];
+    const leakedAnnotations: AnnotationCommittedOperationV2[] = [];
+    const leakedDanmaku: DanmakuEventMessage[] = [];
+    memberSocket.on("op.committed", (op) => leakedOps.push(op));
+    memberSocket.on("presence.delta.v2", (delta) => leakedPresence.push(delta));
+    memberSocket.on("annotation.committed.v2", (op) => leakedAnnotations.push(op));
+    memberSocket.on("danmaku.event", (event) => leakedDanmaku.push(event));
+
+    await ownerSocket
+      .timeout(3_000)
+      .emitWithAck(
+        "operation.submit",
+        createEnvelope(owner, room.id, 1, "https://example.com/after-leave"),
+      );
+    await ownerSocket
+      .timeout(3_000)
+      .emitWithAck(
+        "presence.update.v2",
+        createPresenceV2Update(room.id, logicalTabId, "https://example.com/leave-doc?v=2", 1),
+      );
+    await ownerSocket.timeout(3_000).emitWithAck(
+      "annotation.submit.v2",
+      AnnotationSubmitV2Schema.parse({
+        type: "annotation.submit.v2",
+        protocolVersion: 1,
+        clientOpId: randomUUID(),
+        ...identity,
+        pageKey: annotationSnapshot.pageKey,
+        baseAnnotationSeq: 0,
+        operation: AnnotationOperationV2Schema.parse({
+          type: "stroke.create",
+          stroke: {
+            strokeId: randomUUID(),
+            frameKey: "top",
+            anchor: {
+              type: "document",
+              layoutSignature: { widthCssPx: 1_440, heightCssPx: 5_000 },
+            },
+            points: [
+              { x: 0.2, y: 0.2, pressure: 0.5 },
+              { x: 0.4, y: 0.4, pressure: 0.5 },
+            ],
+            rgb: { r: 255, g: 120, b: 0 },
+            width: 3,
+            contentSignature: { signatureVersion: 1, digest: "A".repeat(43) },
+          },
+        }),
+      }),
+    );
+    await ownerSocket.timeout(3_000).emitWithAck(
+      "danmaku.send",
+      DanmakuSendSchema.parse({
+        type: "danmaku.send",
+        protocolVersion: 1,
+        messageId: randomUUID(),
+        ...identity,
+        text: "after leave",
+      }),
+    );
+
+    await settleSocketDelivery();
+    expect(leakedOps).toEqual([]);
+    expect(leakedPresence).toEqual([]);
+    expect(leakedAnnotations).toEqual([]);
+    expect(leakedDanmaku).toEqual([]);
+  });
+
+  it("evicts all sockets on DELETE /v1/rooms/:roomId after delivering ROOM_DISSOLVED", async () => {
+    const owner = await createActiveSession("evict-dissolve-owner");
+    const member = await createActiveSession("evict-dissolve-member");
+    const room = await createSharedRoom(owner, member);
+
+    const ownerSocket = createSocket(owner.accessToken, baseUrl, 2);
+    const memberSocket = createSocket(member.accessToken, baseUrl, 2);
+    await Promise.all([connect(ownerSocket), connect(memberSocket)]);
+    await Promise.all([
+      ownerSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      memberSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+    ]);
+
+    const ownerDissolved = nextRoomEvent(ownerSocket, (event) => event.kind === "ROOM_DISSOLVED");
+    const memberDissolved = nextRoomEvent(memberSocket, (event) => event.kind === "ROOM_DISSOLVED");
+    const deleteResponse = await app.inject({
+      method: "DELETE",
+      url: `/v1/rooms/${room.id}`,
+      headers: { authorization: `Bearer ${owner.accessToken}` },
+    });
+    expect(deleteResponse.statusCode).toBe(204);
+    await expect(ownerDissolved).resolves.toMatchObject({
+      kind: "ROOM_DISSOLVED",
+      roomId: room.id,
+    });
+    await expect(memberDissolved).resolves.toMatchObject({
+      kind: "ROOM_DISSOLVED",
+      roomId: room.id,
+    });
+
+    await settleSocketDelivery();
+
+    const leakedEvents: RoomEventMessage[] = [];
+    memberSocket.on("room.event", (event) => leakedEvents.push(event));
+    productEvents.publish({
+      type: "ROOM_EVENT",
+      event: RoomEventMessageSchema.parse({
+        type: "room.event",
+        protocolVersion: 1,
+        eventId: randomUUID(),
+        roomId: room.id,
+        roomRevision: 99,
+        occurredAt: now.toISOString(),
+        kind: "ROOM_UPDATED",
+        name: "Post dissolve",
+        visibility: "PRIVATE",
+        joinPolicy: "INVITE_ONLY",
+      }),
+    });
+
+    await settleSocketDelivery();
+    expect(leakedEvents).toEqual([]);
+    expect(
+      await memberSocket
+        .timeout(3_000)
+        .emitWithAck(
+          "operation.submit",
+          createEnvelope(member, room.id, 0, "https://example.com/after-dissolve"),
+        ),
+    ).toMatchObject({ type: "sync.error", code: "ROOM_NOT_FOUND" });
+  });
+
+  it("disconnects sockets on admin user suspension, user revocation, and session/device revocation", async () => {
+    const admin = await administrators.bootstrap({
+      username: "socket-admin",
+      password: "correct horse battery",
+      totpSecret: "JBSWY3DPEHPK3PXP",
+    });
+    const owner = await createActiveSession("revoke-owner");
+    const suspendedUser = await createActiveSession("revoke-suspended");
+    const revokedUser = await createActiveSession("revoke-revoked");
+    const multiDeviceUser = await createActiveSession("revoke-multidevice");
+    const secondDevice = await createAdditionalDeviceSession(multiDeviceUser);
+
+    const room = await createSharedRoom(owner, suspendedUser);
+    for (const user of [revokedUser, multiDeviceUser]) {
+      const invite = await rooms.inviteByUsername({
+        actorUserId: owner.userId,
+        roomId: room.id,
+        username: user.username,
+      });
+      await rooms.acceptInvitation({ actorUserId: user.userId, invitationId: invite.id });
+    }
+
+    const ownerSocket = createSocket(owner.accessToken, baseUrl, 2);
+    const suspendedSocket = createSocket(suspendedUser.accessToken, baseUrl, 2);
+    const revokedSocket = createSocket(revokedUser.accessToken, baseUrl, 2);
+    const deviceOneSocket = createSocket(multiDeviceUser.accessToken, baseUrl, 2);
+    const deviceTwoSocket = createSocket(secondDevice.accessToken, baseUrl, 2);
+    await Promise.all([
+      connect(ownerSocket),
+      connect(suspendedSocket),
+      connect(revokedSocket),
+      connect(deviceOneSocket),
+      connect(deviceTwoSocket),
+    ]);
+    await Promise.all([
+      ownerSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      suspendedSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      revokedSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      deviceOneSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      deviceTwoSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+    ]);
+
+    const waitForDisconnect = (socket: TestSocket): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("socket disconnect timed out")), 3_000);
+        socket.once("disconnect", (reason) => {
+          clearTimeout(timeout);
+          resolve(reason);
+        });
+      });
+
+    // 1. Suspend user -> disconnects socket and blocks room + user-channel broadcasts
+    const suspendedDisconnect = waitForDisconnect(suspendedSocket);
+    const suspendedLeakedOps: CommittedOperation[] = [];
+    const suspendedLeakedNotifications: Notification[] = [];
+    suspendedSocket.on("op.committed", (op) => suspendedLeakedOps.push(op));
+    suspendedSocket.on("notification.created", (n) => suspendedLeakedNotifications.push(n));
+
+    await administrators.suspendUser({
+      administratorId: admin.id,
+      userId: suspendedUser.userId,
+    });
+    await suspendedDisconnect;
+    expect(suspendedSocket.connected).toBe(false);
+
+    // Emit room broadcast + real notification targeting suspendedUser
+    await ownerSocket
+      .timeout(3_000)
+      .emitWithAck(
+        "operation.submit",
+        createEnvelope(owner, room.id, 0, "https://example.com/after-suspend"),
+      );
+    await rooms.removeMember({
+      actorUserId: owner.userId,
+      roomId: room.id,
+      memberUserId: suspendedUser.userId,
+    });
+    await settleSocketDelivery();
+    expect(suspendedLeakedOps).toEqual([]);
+    expect(suspendedLeakedNotifications).toEqual([]);
+
+    // Reconnecting with the suspended token must be rejected
+    const reconnectSocket = createSocket(suspendedUser.accessToken, baseUrl, 2);
+    await expect(rejectedConnection(reconnectSocket)).resolves.toMatchObject({
+      message: "SYNC_AUTH_REQUIRED",
+    });
+
+    // 2. Revoke user -> disconnects socket
+    const revokedDisconnect = waitForDisconnect(revokedSocket);
+    await administrators.revokeUser({
+      administratorId: admin.id,
+      userId: revokedUser.userId,
+    });
+    await revokedDisconnect;
+    expect(revokedSocket.connected).toBe(false);
+
+    // 3. Revoke single device sessions -> disconnects only deviceOne, deviceTwo stays connected
+    const deviceOneDisconnect = waitForDisconnect(deviceOneSocket);
+    await administrators.revokeDeviceSessions({
+      administratorId: admin.id,
+      userId: multiDeviceUser.userId,
+      deviceId: multiDeviceUser.deviceId,
+    });
+    await deviceOneDisconnect;
+    expect(deviceOneSocket.connected).toBe(false);
+    expect(deviceTwoSocket.connected).toBe(true);
+
+    const deviceTwoOp = new Promise<CommittedOperation>((resolve) =>
+      deviceTwoSocket.once("op.committed", resolve),
+    );
+    await ownerSocket
+      .timeout(3_000)
+      .emitWithAck(
+        "operation.submit",
+        createEnvelope(owner, room.id, 1, "https://example.com/after-device-revoke"),
+      );
+    await expect(deviceTwoOp).resolves.toMatchObject({
+      operation: expect.objectContaining({ url: "https://example.com/after-device-revoke" }),
+    });
+
+    // 4. Revoke all user sessions -> disconnects remaining deviceTwo
+    const deviceTwoDisconnect = waitForDisconnect(deviceTwoSocket);
+    await administrators.revokeAllUserSessions({
+      administratorId: admin.id,
+      userId: multiDeviceUser.userId,
+    });
+    await deviceTwoDisconnect;
+    expect(deviceTwoSocket.connected).toBe(false);
+  });
+
+  it("serializes room eviction with an in-flight room.sync so a racing sync cannot re-join a removed member", async () => {
+    class BlockingSequencer extends RoomSequencer {
+      #barrier:
+        | {
+            markEntered(): void;
+            entered: Promise<void>;
+            wait: Promise<void>;
+          }
+        | undefined;
+
+      public blockNextSync(): { entered: Promise<void>; release(): void } {
+        let markEntered = (): void => undefined;
+        let release = (): void => undefined;
+        const entered = new Promise<void>((resolve) => {
+          markEntered = resolve;
+        });
+        const wait = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        this.#barrier = { markEntered, entered, wait };
+        return { entered, release };
+      }
+
+      public override async synchronize(input: Parameters<RoomSequencer["synchronize"]>[0]) {
+        const result = await super.synchronize(input);
+        const barrier = this.#barrier;
+        if (barrier !== undefined) {
+          this.#barrier = undefined;
+          barrier.markEntered();
+          await barrier.wait;
+        }
+        return result;
+      }
+    }
+
+    const raceEvents = new RoomProductEventBus();
+    const raceNotifications = new NotificationService({ db, events: raceEvents, now: () => now });
+    const raceRooms = new RoomService({
+      db,
+      events: raceEvents,
+      notifications: raceNotifications,
+      now: () => now,
+    });
+    const blockingSequencer = new BlockingSequencer({ db, now: () => now });
+    const raceApp = await buildPublicApp({
+      db,
+      accounts,
+      rooms: raceRooms,
+      notifications: raceNotifications,
+      productEvents: raceEvents,
+      revocationEvents: new IdentityRevocationEventBus(),
+      sequencer: blockingSequencer,
+      annotationHmacKey,
+      now: () => now,
+      logger: false,
+    });
+    await raceApp.listen({ host: "127.0.0.1", port: 0 });
+    const address = raceApp.server.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("expected an ephemeral TCP address");
+    }
+    const raceUrl = `http://127.0.0.1:${address.port}`;
+
+    const owner = await createActiveSession("race-evict-owner");
+    const member = await createActiveSession("race-evict-member");
+    const room = await raceRooms.createRoom({ actorUserId: owner.userId, name: "Race room" });
+    const invite = await raceRooms.inviteByUsername({
+      actorUserId: owner.userId,
+      roomId: room.id,
+      username: member.username,
+    });
+    await raceRooms.acceptInvitation({ actorUserId: member.userId, invitationId: invite.id });
+
+    const ownerSocket = createSocket(owner.accessToken, raceUrl, 2);
+    const memberSocket = createSocket(member.accessToken, raceUrl, 2);
+    try {
+      await Promise.all([connect(ownerSocket), connect(memberSocket)]);
+      await ownerSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+      const barrier = blockingSequencer.blockNextSync();
+      const memberSyncPromise = memberSocket
+        .timeout(3_000)
+        .emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+      await barrier.entered;
+
+      // Remove member while member's room.sync has already passed DB authorization but not yet joined
+      const deleteResponse = await raceApp.inject({
+        method: "DELETE",
+        url: `/v1/rooms/${room.id}/members/${member.userId}`,
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+      });
+      expect(deleteResponse.statusCode).toBe(204);
+
+      barrier.release();
+      await expect(memberSyncPromise).resolves.toMatchObject({
+        type: "sync.error",
+        code: "ROOM_NOT_FOUND",
+      });
+      await settleSocketDelivery();
+
+      const leakedOps: CommittedOperation[] = [];
+      memberSocket.on("op.committed", (op) => leakedOps.push(op));
+      await ownerSocket
+        .timeout(3_000)
+        .emitWithAck(
+          "operation.submit",
+          createEnvelope(owner, room.id, 0, "https://example.com/after-race-evict"),
+        );
+      await settleSocketDelivery();
+      expect(leakedOps).toEqual([]);
+    } finally {
+      ownerSocket.disconnect();
+      memberSocket.disconnect();
+      await raceApp.close();
+    }
+  });
+
+  it("delivers account revocation across independent server instances via Postgres outbox and LISTEN/NOTIFY", async () => {
+    const owner = await createActiveSession("cross-proc-owner");
+    const target = await createActiveSession("cross-proc-target");
+    const targetSecondDevice = await accounts.login({
+      username: target.username,
+      password: "correct horse battery",
+      deviceId: randomUUID(),
+    });
+    const room = await createSharedRoom(owner, target);
+
+    const publisher = new PostgresIdentityRevocationPublisher();
+    const outboxAdmin = new AdminService({
+      db,
+      totpEncryptionKey: new Uint8Array(32).fill(11),
+      now: () => now,
+      revocationEvents: publisher,
+    });
+    const admin = await outboxAdmin.bootstrap({
+      username: "CrossProcAdmin",
+      password: "administrator horse battery",
+      totpSecret: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+    });
+    const relayA = new PostgresIdentityRevocationRelay({
+      db,
+      connectionString,
+      pollIntervalMs: 5_000,
+    });
+    const relayB = new PostgresIdentityRevocationRelay({
+      db,
+      connectionString,
+      pollIntervalMs: 5_000,
+    });
+    await Promise.all([relayA.start(), relayB.start()]);
+
+    const replicaA = await buildPublicApp({
+      db,
+      accounts,
+      rooms,
+      revocationEvents: relayA,
+      sequencer: new RoomSequencer({ db, now: () => now }),
+      annotationHmacKey,
+      now: () => now,
+      logger: false,
+    });
+    const replicaB = await buildPublicApp({
+      db,
+      accounts,
+      rooms,
+      revocationEvents: relayB,
+      sequencer: new RoomSequencer({ db, now: () => now }),
+      annotationHmacKey,
+      now: () => now,
+      logger: false,
+    });
+    await Promise.all([
+      replicaA.listen({ host: "127.0.0.1", port: 0 }),
+      replicaB.listen({ host: "127.0.0.1", port: 0 }),
+    ]);
+    const addressA = replicaA.server.address();
+    const addressB = replicaB.server.address();
+    if (
+      addressA === null ||
+      typeof addressA === "string" ||
+      addressB === null ||
+      typeof addressB === "string"
+    ) {
+      throw new Error("expected ephemeral TCP addresses");
+    }
+
+    const socketA = createSocket(target.accessToken, `http://127.0.0.1:${addressA.port}`, 2);
+    const socketB = createSocket(
+      targetSecondDevice.accessToken,
+      `http://127.0.0.1:${addressB.port}`,
+      2,
+    );
+    try {
+      await Promise.all([connect(socketA), connect(socketB)]);
+      await Promise.all([
+        socketA.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+        socketB.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      ]);
+
+      const disconnectedA = new Promise<string>((resolve) => socketA.once("disconnect", resolve));
+      const disconnectedB = new Promise<string>((resolve) => socketB.once("disconnect", resolve));
+
+      await outboxAdmin.suspendUser({ administratorId: admin.id, userId: target.userId });
+
+      await expect(
+        Promise.race([
+          Promise.all([disconnectedA, disconnectedB]),
+          new Promise<never>((_resolve, reject) => {
+            setTimeout(
+              () => reject(new Error("timed out waiting for cross-instance disconnect")),
+              5_000,
+            );
+          }),
+        ]),
+      ).resolves.toEqual(["io server disconnect", "io server disconnect"]);
+    } finally {
+      socketA.disconnect();
+      socketB.disconnect();
+      await Promise.all([replicaA.close(), replicaB.close()]);
+      await Promise.all([relayA.close(), relayB.close()]);
+    }
+  });
+
+  it("ignores replayed or out-of-order revocation events for newer authorization versions", async () => {
+    const owner = await createActiveSession("replay-owner");
+    const target = await createActiveSession("replay-target");
+    const room = await createSharedRoom(owner, target);
+
+    const capturedEvents: IdentityRevocationEvent[] = [];
+    const unsubscribeCapture = revocationEvents.subscribe((event) => {
+      capturedEvents.push(event);
+    });
+
+    const admin = await administrators.bootstrap({
+      username: "ReplayAdmin",
+      password: "administrator horse battery",
+      totpSecret: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+    });
+
+    const oldSocket = createSocket(target.accessToken, baseUrl, 2);
+    let newSocket: Socket<ServerToClientEvents, ClientToServerEvents> | undefined;
+    try {
+      await connect(oldSocket);
+      await oldSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+      const oldDisconnected = new Promise<string>((resolve) =>
+        oldSocket.once("disconnect", resolve),
+      );
+      await administrators.revokeAllUserSessions({
+        administratorId: admin.id,
+        userId: target.userId,
+      });
+      expect(await oldDisconnected).toBe("io server disconnect");
+
+      const revokeEvent = capturedEvents.find(
+        (event) => event.type === "USER_SESSIONS_REVOKED" && event.userId === target.userId,
+      );
+      expect(revokeEvent).toBeDefined();
+      expect(revokeEvent?.authorizationVersion).toBeGreaterThanOrEqual(1);
+
+      const freshSession = await accounts.login({
+        username: target.username,
+        password: "correct horse battery",
+        deviceId: target.deviceId,
+      });
+
+      newSocket = createSocket(freshSession.accessToken, baseUrl, 2);
+      await connect(newSocket);
+      await newSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+      // Replay with the same eventId AND with a new eventId (simulating out-of-order retry)
+      revocationEvents.publish(revokeEvent!);
+      revocationEvents.publish({
+        ...revokeEvent!,
+        eventId: randomUUID(),
+      });
+      await settleSocketDelivery();
+
+      expect(newSocket.connected).toBe(true);
+    } finally {
+      unsubscribeCapture();
+      oldSocket.disconnect();
+      newSocket?.disconnect();
+    }
+  });
+
+  it("force-disconnects a socket fail-closed when channel leave fails during room eviction", async () => {
+    const owner = await createActiveSession("failclosed-owner");
+    const member = await createActiveSession("failclosed-member");
+    const room = await createSharedRoom(owner, member);
+
+    const failFastify = (await import("fastify")).default({ logger: false });
+    const presence = new RoomPresenceService({ db, now: () => now });
+    const {
+      AnnotationPageKeyDeriver,
+      AnnotationService,
+      DanmakuService,
+      DocumentAuthorizationService,
+      RoomMediaGroupService,
+      RoomPointerService,
+      StrokePreviewService,
+    } = await import("@syncaction/sync");
+    const documentAuthorization = new DocumentAuthorizationService({ db, presence });
+    const failRevocationBus = new IdentityRevocationEventBus();
+    const failProductBus = new RoomProductEventBus();
+    const attached = attachSyncSocket(failFastify, {
+      accounts,
+      sequencer,
+      presence,
+      pointers: new RoomPointerService({ authorization: presence }),
+      media: new RoomMediaGroupService({ authorization: documentAuthorization }),
+      annotations: new AnnotationService({
+        db,
+        authorization: documentAuthorization,
+        pageKeys: new AnnotationPageKeyDeriver(annotationHmacKey),
+      }),
+      danmaku: new DanmakuService({ authorization: documentAuthorization }),
+      previews: new StrokePreviewService({ authorization: documentAuthorization }),
+      productEvents: failProductBus,
+      revocationEvents: failRevocationBus,
+      isPublicRoom: async () => false,
+    });
+    await failFastify.listen({ host: "127.0.0.1", port: 0 });
+    const address = failFastify.server.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("expected ephemeral TCP address");
+    }
+
+    const memberSocket = createSocket(member.accessToken, `http://127.0.0.1:${address.port}`, 2);
+    try {
+      await connect(memberSocket);
+      await memberSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+      // Inject a failing leave() on the server-side socket to simulate an async adapter error
+      const ioServer = (failFastify as unknown as { io?: unknown }).io;
+      expect(ioServer).toBeUndefined();
+      // Force failure via presence.removeSocket throwing during Phase 2 cleanup
+      const originalRemoveSocket = presence.removeSocket.bind(presence);
+      presence.removeSocket = () => {
+        presence.removeSocket = originalRemoveSocket;
+        throw new Error("simulated adapter/cleanup failure");
+      };
+
+      const disconnected = new Promise<string>((resolve) =>
+        memberSocket.once("disconnect", resolve),
+      );
+      await attached.evictRoomSockets(room.id, member.userId);
+      expect(await disconnected).toBe("io server disconnect");
+    } finally {
+      memberSocket.disconnect();
+      await failFastify.close();
+    }
+  });
+
+  it("rejects startup when revocationEvents is omitted on AdminService or buildPublicApp", async () => {
+    expect(
+      () =>
+        new AdminService({
+          db,
+          totpEncryptionKey: new Uint8Array(32).fill(11),
+          revocationEvents: undefined as unknown as IdentityRevocationEventBus,
+        }),
+    ).toThrow();
+
+    await expect(
+      buildPublicApp({
+        db,
+        accounts,
+        rooms,
+        sequencer,
+        annotationHmacKey,
+        revocationEvents: undefined as unknown as IdentityRevocationEventBus,
+        logger: false,
+      }),
+    ).rejects.toThrow(/revocationEvents/u);
   });
 });
 

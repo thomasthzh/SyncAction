@@ -1,6 +1,10 @@
 import rateLimit from "@fastify/rate-limit";
 import type { createDatabase } from "@syncaction/database";
-import { AccountActivationService, type AccountService } from "@syncaction/identity";
+import {
+  AccountActivationService,
+  type AccountService,
+  type IdentityRevocationEventSource,
+} from "@syncaction/identity";
 import {
   NotificationService,
   RoomDiscoveryService,
@@ -43,6 +47,7 @@ export interface BuildPublicAppOptions {
   danmaku?: DanmakuService;
   previews?: StrokePreviewService;
   productEvents?: RoomProductEventBus;
+  revocationEvents: IdentityRevocationEventSource;
   notifications?: NotificationService;
   discovery?: RoomDiscoveryService;
   authRateLimitMax?: number;
@@ -54,6 +59,13 @@ export interface BuildPublicAppOptions {
 }
 
 export async function buildPublicApp(options: BuildPublicAppOptions): Promise<FastifyInstance> {
+  if (
+    options.revocationEvents === undefined ||
+    options.revocationEvents === null ||
+    typeof options.revocationEvents.subscribe !== "function"
+  ) {
+    throw new Error("buildPublicApp requires a revocationEvents source");
+  }
   const app = Fastify({
     logger: options.logger ?? true,
     trustProxy: TRUSTED_PROXY_CIDRS,
@@ -136,6 +148,7 @@ export async function buildPublicApp(options: BuildPublicAppOptions): Promise<Fa
     danmaku,
     previews,
     productEvents,
+    revocationEvents: options.revocationEvents,
     isPublicRoom: async (roomId) =>
       (await options.db
         .selectFrom("rooms")

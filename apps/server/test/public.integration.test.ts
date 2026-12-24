@@ -4,6 +4,7 @@ import {
   AccountService,
   AdminService,
   createAccessTokenCodec,
+  IdentityRevocationEventBus,
 } from "@syncaction/identity";
 import { NotificationService, RoomProductEventBus, RoomService } from "@syncaction/rooms";
 import { RoomSequencer } from "@syncaction/sync";
@@ -29,6 +30,7 @@ let administrators: AdminService;
 let rooms: RoomService;
 let notifications: NotificationService;
 let productEvents: RoomProductEventBus;
+let revocationEvents: IdentityRevocationEventBus;
 let sequencer: RoomSequencer;
 let administratorId: string;
 let app: FastifyInstance;
@@ -46,10 +48,12 @@ beforeAll(async () => {
     }),
     now: () => now,
   });
+  revocationEvents = new IdentityRevocationEventBus();
   administrators = new AdminService({
     db,
     totpEncryptionKey: new Uint8Array(32).fill(11),
     now: () => now,
+    revocationEvents,
   });
   activation = new AccountActivationService({ db, accounts, now: () => now });
   productEvents = new RoomProductEventBus();
@@ -72,6 +76,7 @@ beforeAll(async () => {
     rooms,
     notifications,
     productEvents,
+    revocationEvents,
     sequencer,
     annotationHmacKey,
     authRateLimitMax: 100,
@@ -415,6 +420,7 @@ describe("public identity routes", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer,
       annotationHmacKey,
       authRateLimitMax: 1,
@@ -489,6 +495,7 @@ describe("public identity routes", () => {
       db,
       accounts,
       rooms,
+      revocationEvents,
       sequencer,
       annotationHmacKey,
       logger: false,

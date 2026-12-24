@@ -11,6 +11,7 @@ import * as productCollaboration from "./migrations/008-product-collaboration.js
 import * as annotationContentSignatures from "./migrations/009-annotation-content-signatures.js";
 import * as accountActivation from "./migrations/010-account-activation.js";
 import * as accountKeyLogin from "./migrations/011-account-key-login.js";
+import * as identityRevocationOutbox from "./migrations/012-identity-revocation-outbox.js";
 import type { Database } from "./schema.js";
 
 class SyncActionMigrationProvider implements MigrationProvider {
@@ -27,6 +28,7 @@ class SyncActionMigrationProvider implements MigrationProvider {
       "009-annotation-content-signatures": annotationContentSignatures,
       "010-account-activation": accountActivation,
       "011-account-key-login": accountKeyLogin,
+      "012-identity-revocation-outbox": identityRevocationOutbox,
     };
   }
 }
