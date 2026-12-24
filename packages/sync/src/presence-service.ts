@@ -73,7 +73,8 @@ export class RoomPresenceService {
   readonly #now: () => Date;
   readonly #leaseMs: number;
   readonly #maxRoomEntries: number;
-  readonly #entries = new Map<string, StoredPresence>();
+  readonly #entriesByRoom = new Map<string, Map<string, StoredPresence>>();
+  readonly #membersBySocket = new Map<string, Map<string, Set<string>>>();
   readonly #sequenceByRoom = new Map<string, number>();
 
   public constructor(options: RoomPresenceServiceOptions) {
@@ -179,9 +180,10 @@ export class RoomPresenceService {
     }
 
     const onlineUsersBefore = this.#storedUserIds(update.roomId, nowMs);
-    const key = presenceKey(update.roomId, principal.userId, principal.deviceId);
+    const key = memberKey(principal.userId, principal.deviceId);
+    const existingRoomEntries = this.#entriesByRoom.get(update.roomId);
     if (
-      !this.#entries.has(key) &&
+      !(existingRoomEntries?.has(key) ?? false) &&
       this.#roomEntries(update.roomId, nowMs).length >= this.#maxRoomEntries
     ) {
       throw new SyncError("OPERATION_RATE_LIMITED");
@@ -202,8 +204,7 @@ export class RoomPresenceService {
       socketId,
       validatedAt: nowMs,
     };
-    const previousPresence = this.#entries.get(key);
-    this.#entries.set(key, nextPresence);
+    const previousPresence = this.#setEntry(update.roomId, key, nextPresence);
     const changes: PresenceDeltaChange[] = removedExpired.map((presence) => ({
       kind: "REMOVE",
       userId: presence.userId,
@@ -295,7 +296,9 @@ export class RoomPresenceService {
     if (!Number.isSafeInteger(nowMs) || nowMs < 1) {
       throw new SyncError("RECOVERY_REQUIRED");
     }
-    const presence = this.#entries.get(presenceKey(roomId, principal.userId, principal.deviceId));
+    const presence = this.#entriesByRoom
+      .get(roomId)
+      ?.get(memberKey(principal.userId, principal.deviceId));
     if (
       presence === undefined ||
       presence.expiresAt <= nowMs ||
@@ -311,16 +314,39 @@ export class RoomPresenceService {
 
   public hasRoomEntries(roomIdInput: unknown): boolean {
     const roomId = RoomIdSchema.parse(roomIdInput);
-    return this.#roomEntries(roomId, this.#validatedNowMs()).length > 0;
+    const nowMs = this.#validatedNowMs();
+    const roomEntries = this.#entriesByRoom.get(roomId);
+    if (roomEntries === undefined) {
+      return false;
+    }
+    for (const presence of roomEntries.values()) {
+      if (presence.expiresAt > nowMs) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public onlineUserIds(roomIdInput?: unknown): ReadonlySet<string> {
     const roomId = roomIdInput === undefined ? undefined : RoomIdSchema.parse(roomIdInput);
     const nowMs = this.#validatedNowMs();
     const users = new Set<string>();
-    for (const [key, presence] of this.#entries) {
-      if (presence.expiresAt > nowMs && (roomId === undefined || roomIdFromKey(key) === roomId)) {
-        users.add(presence.userId);
+    if (roomId !== undefined) {
+      const roomEntries = this.#entriesByRoom.get(roomId);
+      if (roomEntries !== undefined) {
+        for (const presence of roomEntries.values()) {
+          if (presence.expiresAt > nowMs) {
+            users.add(presence.userId);
+          }
+        }
+      }
+      return users;
+    }
+    for (const roomEntries of this.#entriesByRoom.values()) {
+      for (const presence of roomEntries.values()) {
+        if (presence.expiresAt > nowMs) {
+          users.add(presence.userId);
+        }
       }
     }
     return users;
@@ -328,26 +354,39 @@ export class RoomPresenceService {
 
   public removeSocket(socketIdInput: unknown): PresenceRoomMutationResult[] {
     const socketId = parseSocketId(socketIdInput);
+    const roomsForSocket = this.#membersBySocket.get(socketId);
+    if (roomsForSocket === undefined) {
+      return [];
+    }
+    this.#membersBySocket.delete(socketId);
     const removedByRoom = new Map<string, StoredPresence[]>();
-    for (const [key, presence] of this.#entries) {
-      if (presence.socketId === socketId) {
-        this.#entries.delete(key);
-        const roomId = roomIdFromKey(key);
-        const removed = removedByRoom.get(roomId) ?? [];
-        removed.push(presence);
+    for (const [roomId, memberKeys] of roomsForSocket) {
+      const roomEntries = this.#entriesByRoom.get(roomId);
+      if (roomEntries === undefined) {
+        continue;
+      }
+      const removed: StoredPresence[] = [];
+      for (const key of memberKeys) {
+        const presence = roomEntries.get(key);
+        if (presence !== undefined && presence.socketId === socketId) {
+          roomEntries.delete(key);
+          removed.push(presence);
+        }
+      }
+      if (roomEntries.size === 0) {
+        this.#entriesByRoom.delete(roomId);
+      }
+      if (removed.length > 0) {
         removedByRoom.set(roomId, removed);
       }
     }
     return [...removedByRoom.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([roomId, removed]) => {
-        const onlineUsersBefore = new Set([
-          ...this.#storedUserIds(roomId),
-          ...removed.map(({ userId }) => userId),
-        ]);
+        const remainingUsers = this.#storedUserIds(roomId);
         return {
           delta: this.#createDelta(roomId, removalChanges(removed)),
-          onlineUserSetChanged: !sameStringSet(onlineUsersBefore, this.#storedUserIds(roomId)),
+          onlineUserSetChanged: removed.some(({ userId }) => !remainingUsers.has(userId)),
         };
       });
   }
@@ -358,71 +397,172 @@ export class RoomPresenceService {
   ): PresenceRoomMutationResult | null {
     const socketId = parseSocketId(socketIdInput);
     const roomId = RoomIdSchema.parse(roomIdInput);
-    const onlineUsersBefore = this.#storedUserIds(roomId);
+    const roomsForSocket = this.#membersBySocket.get(socketId);
+    const memberKeys = roomsForSocket?.get(roomId);
+    if (roomsForSocket === undefined || memberKeys === undefined) {
+      return null;
+    }
+    roomsForSocket.delete(roomId);
+    if (roomsForSocket.size === 0) {
+      this.#membersBySocket.delete(socketId);
+    }
+    const roomEntries = this.#entriesByRoom.get(roomId);
+    if (roomEntries === undefined) {
+      return null;
+    }
     const removed: StoredPresence[] = [];
-    for (const [key, presence] of this.#entries) {
-      if (presence.socketId === socketId && roomIdFromKey(key) === roomId) {
-        this.#entries.delete(key);
+    for (const key of memberKeys) {
+      const presence = roomEntries.get(key);
+      if (presence !== undefined && presence.socketId === socketId) {
+        roomEntries.delete(key);
         removed.push(presence);
       }
     }
-    return removed.length === 0
-      ? null
-      : {
-          delta: this.#createDelta(roomId, removalChanges(removed)),
-          onlineUserSetChanged: !sameStringSet(onlineUsersBefore, this.#storedUserIds(roomId)),
-        };
+    if (roomEntries.size === 0) {
+      this.#entriesByRoom.delete(roomId);
+    }
+    if (removed.length === 0) {
+      return null;
+    }
+    const remainingUsers = this.#storedUserIds(roomId);
+    return {
+      delta: this.#createDelta(roomId, removalChanges(removed)),
+      onlineUserSetChanged: removed.some(({ userId }) => !remainingUsers.has(userId)),
+    };
   }
 
   public sweep(): PresenceRoomMutationResult[] {
     const nowMs = this.#validatedNowMs();
-    const removedByRoom = new Map<string, StoredPresence[]>();
-    for (const [key, presence] of this.#entries) {
-      if (presence.expiresAt <= nowMs) {
-        this.#entries.delete(key);
-        const roomId = roomIdFromKey(key);
-        const removed = removedByRoom.get(roomId) ?? [];
-        removed.push(presence);
-        removedByRoom.set(roomId, removed);
+    const removedByRoom = new Map<
+      string,
+      { removed: StoredPresence[]; onlineUserSetChanged: boolean }
+    >();
+    for (const [roomId, roomEntries] of this.#entriesByRoom) {
+      const removed: StoredPresence[] = [];
+      for (const [key, presence] of roomEntries) {
+        if (presence.expiresAt <= nowMs) {
+          roomEntries.delete(key);
+          this.#unindexSocketMember(presence.socketId, roomId, key);
+          removed.push(presence);
+        }
+      }
+      if (removed.length === 0) {
+        continue;
+      }
+      if (roomEntries.size === 0) {
+        this.#entriesByRoom.delete(roomId);
+        removedByRoom.set(roomId, { removed, onlineUserSetChanged: true });
+      } else {
+        const remainingUsers = new Set<string>();
+        for (const presence of roomEntries.values()) {
+          remainingUsers.add(presence.userId);
+        }
+        removedByRoom.set(roomId, {
+          removed,
+          onlineUserSetChanged: removed.some(({ userId }) => !remainingUsers.has(userId)),
+        });
       }
     }
     return [...removedByRoom.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
-      .map(([roomId, removed]) => {
-        const onlineUsersBefore = new Set([
-          ...this.#storedUserIds(roomId),
-          ...removed.map(({ userId }) => userId),
-        ]);
-        return {
-          delta: this.#createDelta(roomId, removalChanges(removed)),
-          onlineUserSetChanged: !sameStringSet(onlineUsersBefore, this.#storedUserIds(roomId)),
-        };
-      });
+      .map(([roomId, { removed, onlineUserSetChanged }]) => ({
+        delta: this.#createDelta(roomId, removalChanges(removed)),
+        onlineUserSetChanged,
+      }));
+  }
+
+  #setEntry(roomId: string, key: string, nextPresence: StoredPresence): StoredPresence | undefined {
+    let roomEntries = this.#entriesByRoom.get(roomId);
+    if (roomEntries === undefined) {
+      roomEntries = new Map();
+      this.#entriesByRoom.set(roomId, roomEntries);
+    }
+    const previous = roomEntries.get(key);
+    if (previous !== undefined && previous.socketId !== nextPresence.socketId) {
+      this.#unindexSocketMember(previous.socketId, roomId, key);
+    }
+    roomEntries.set(key, nextPresence);
+    this.#indexSocketMember(nextPresence.socketId, roomId, key);
+    return previous;
+  }
+
+  #indexSocketMember(socketId: string, roomId: string, key: string): void {
+    let rooms = this.#membersBySocket.get(socketId);
+    if (rooms === undefined) {
+      rooms = new Map();
+      this.#membersBySocket.set(socketId, rooms);
+    }
+    let members = rooms.get(roomId);
+    if (members === undefined) {
+      members = new Set();
+      rooms.set(roomId, members);
+    }
+    members.add(key);
+  }
+
+  #unindexSocketMember(socketId: string, roomId: string, key: string): void {
+    const rooms = this.#membersBySocket.get(socketId);
+    if (rooms === undefined) {
+      return;
+    }
+    const members = rooms.get(roomId);
+    if (members === undefined) {
+      return;
+    }
+    members.delete(key);
+    if (members.size === 0) {
+      rooms.delete(roomId);
+      if (rooms.size === 0) {
+        this.#membersBySocket.delete(socketId);
+      }
+    }
   }
 
   #roomEntries(roomId: string, nowMs?: number): StoredPresence[] {
-    const prefix = `${roomId}:`;
-    return [...this.#entries.entries()]
-      .filter(
-        ([key, presence]) =>
-          key.startsWith(prefix) && (nowMs === undefined || presence.expiresAt > nowMs),
-      )
-      .map(([, presence]) => presence);
+    const roomEntries = this.#entriesByRoom.get(roomId);
+    if (roomEntries === undefined) {
+      return [];
+    }
+    const entries: StoredPresence[] = [];
+    for (const presence of roomEntries.values()) {
+      if (nowMs === undefined || presence.expiresAt > nowMs) {
+        entries.push(presence);
+      }
+    }
+    return entries;
   }
 
   #takeExpired(nowMs: number, roomId: string): StoredPresence[] {
+    const roomEntries = this.#entriesByRoom.get(roomId);
+    if (roomEntries === undefined) {
+      return [];
+    }
     const removed: StoredPresence[] = [];
-    for (const [key, presence] of this.#entries) {
-      if (roomIdFromKey(key) === roomId && presence.expiresAt <= nowMs) {
-        this.#entries.delete(key);
+    for (const [key, presence] of roomEntries) {
+      if (presence.expiresAt <= nowMs) {
+        roomEntries.delete(key);
+        this.#unindexSocketMember(presence.socketId, roomId, key);
         removed.push(presence);
       }
+    }
+    if (roomEntries.size === 0) {
+      this.#entriesByRoom.delete(roomId);
     }
     return removed;
   }
 
   #storedUserIds(roomId: string, nowMs?: number): Set<string> {
-    return new Set(this.#roomEntries(roomId, nowMs).map(({ userId }) => userId));
+    const users = new Set<string>();
+    const roomEntries = this.#entriesByRoom.get(roomId);
+    if (roomEntries === undefined) {
+      return users;
+    }
+    for (const presence of roomEntries.values()) {
+      if (nowMs === undefined || presence.expiresAt > nowMs) {
+        users.add(presence.userId);
+      }
+    }
+    return users;
   }
 
   #createDelta(roomId: string, changes: PresenceDeltaChange[]): PresenceDeltaMessage {
@@ -499,12 +639,8 @@ function isUuid(input: unknown): input is string {
   return typeof input === "string" && UUID_PATTERN.test(input);
 }
 
-function presenceKey(roomId: string, userId: string, deviceId: string): string {
-  return `${roomId}:${userId}:${deviceId}`;
-}
-
-function roomIdFromKey(key: string): string {
-  return key.slice(0, 36);
+function memberKey(userId: string, deviceId: string): string {
+  return `${userId}:${deviceId}`;
 }
 
 function comparePresence(

@@ -508,4 +508,216 @@ describe("RoomPointerService", () => {
       }),
     ).toThrow(expect.objectContaining({ code: "RECOVERY_REQUIRED" }));
   });
+
+  it("isolates rooms, handles lease socket reassignment, and preserves clear ordering", () => {
+    const roomA = RoomIdSchema.parse("018f8f8e-4b5c-7d6e-8f90-123456789c01");
+    const roomB = RoomIdSchema.parse("018f8f8e-4b5c-7d6e-8f90-123456789c02");
+    const leaseA = "018f8f8e-4b5c-7d6e-8f90-123456789c11";
+    const leaseB = "018f8f8e-4b5c-7d6e-8f90-123456789c12";
+    const pointers = createPointers({ minimumIntervalMs: 1 });
+
+    // Create leases in roomB and roomA on socket-old
+    pointers.lease({
+      principal: principal(),
+      socketId: "socket-old",
+      update: { ...leaseUpdate, roomId: roomB, leaseId: leaseB },
+    });
+    pointers.lease({
+      principal: principal(),
+      socketId: "socket-old",
+      update: { ...leaseUpdate, roomId: roomA, leaseId: leaseA },
+    });
+
+    // Reassign roomA lease to socket-new with same leaseId
+    nowMs += 100;
+    pointers.lease({
+      principal: principal(),
+      socketId: "socket-new",
+      update: { ...leaseUpdate, roomId: roomA, leaseId: leaseA },
+    });
+
+    expect(
+      pointers.findActiveLease({
+        principal: principal(),
+        socketId: "socket-old",
+        roomId: roomA,
+        leaseId: leaseA,
+      }),
+    ).toBeNull();
+    expect(
+      pointers.findActiveLease({
+        principal: principal(),
+        socketId: "socket-new",
+        roomId: roomA,
+        leaseId: leaseA,
+      }),
+    ).toMatchObject({ leaseId: leaseA });
+
+    // Disconnecting socket-old clears only roomB, leaving roomA intact
+    expect(pointers.removeSocketLeases("socket-old")).toEqual([
+      {
+        type: "pointer.lease.clear",
+        protocolVersion: 1,
+        roomId: roomB,
+        userId,
+        deviceId,
+        leaseId: leaseB,
+      },
+    ]);
+    expect(pointers.leaseSnapshot(roomA).leases).toHaveLength(1);
+    expect(pointers.leaseSnapshot(roomB).leases).toEqual([]);
+
+    // Disconnecting socket-new clears roomA
+    expect(pointers.removeSocketLeases("socket-new")).toEqual([
+      {
+        type: "pointer.lease.clear",
+        protocolVersion: 1,
+        roomId: roomA,
+        userId,
+        deviceId,
+        leaseId: leaseA,
+      },
+    ]);
+    expect(pointers.leaseSnapshot(roomA).leases).toEqual([]);
+
+    // Multi-room legacy pointers sorted by roomId, userId, deviceId on removeSocket
+    pointers.update({
+      principal: principal(),
+      socketId: "socket-multi",
+      update: { ...update, roomId: roomB },
+    });
+    nowMs += 1;
+    pointers.update({
+      principal: principal(),
+      socketId: "socket-multi",
+      update: { ...update, roomId: roomA },
+    });
+    expect(pointers.removeSocket("socket-multi").map((msg) => msg.roomId)).toEqual([roomA, roomB]);
+  });
+
+  it("avoids global scans on room/socket operations and prunes empty maps and socket indexes", () => {
+    const pointers = createPointers({ minimumIntervalMs: 1 });
+    const roomCount = 200;
+    const entriesPerRoom = 5;
+    const rooms = Array.from({ length: roomCount }, (_, i) =>
+      RoomIdSchema.parse(`018fa100-4b5c-7d6e-8f90-${(i + 1).toString(16).padStart(12, "0")}`),
+    );
+    const makeId = (prefix: string, n: number) =>
+      `018f${prefix}-4b5c-7d6e-8f90-${n.toString(16).padStart(12, "0")}`;
+
+    for (let r = 0; r < roomCount; r++) {
+      const targetRoom = rooms[r]!;
+      for (let m = 0; m < entriesPerRoom; m++) {
+        const idx = r * entriesPerRoom + m + 1;
+        pointers.update({
+          principal: principal({
+            userId: makeId("d100", idx),
+            deviceId: DeviceIdSchema.parse(makeId("e100", idx)),
+          }),
+          socketId: `socket-${idx}`,
+          update: { ...update, roomId: targetRoom },
+        });
+      }
+    }
+
+    const targetRoom = rooms[0]!;
+    const targetPrincipal = principal({
+      userId: makeId("d100", 1),
+      deviceId: DeviceIdSchema.parse(makeId("e100", 1)),
+    });
+
+    function countIterations<T>(fn: () => T): { result: T; iterations: number } {
+      let iterations = 0;
+      const origMapIter = Map.prototype[Symbol.iterator];
+      const origMapEntries = Map.prototype.entries;
+      const origMapValues = Map.prototype.values;
+      const origMapKeys = Map.prototype.keys;
+      const origSetIter = Set.prototype[Symbol.iterator];
+
+      function wrap<V>(iter: MapIterator<V> | SetIterator<V>) {
+        const origNext = iter.next.bind(iter);
+        iter.next = () => {
+          const step = origNext();
+          if (!step.done) {
+            iterations += 1;
+          }
+          return step;
+        };
+        return iter;
+      }
+
+      Map.prototype[Symbol.iterator] = function () {
+        return wrap(origMapIter.call(this));
+      };
+      Map.prototype.entries = function () {
+        return wrap(origMapEntries.call(this));
+      };
+      Map.prototype.values = function () {
+        return wrap(origMapValues.call(this));
+      };
+      Map.prototype.keys = function () {
+        return wrap(origMapKeys.call(this));
+      };
+      Set.prototype[Symbol.iterator] = function () {
+        return wrap(origSetIter.call(this));
+      };
+
+      try {
+        return { result: fn(), iterations };
+      } finally {
+        Map.prototype[Symbol.iterator] = origMapIter;
+        Map.prototype.entries = origMapEntries;
+        Map.prototype.values = origMapValues;
+        Map.prototype.keys = origMapKeys;
+        Set.prototype[Symbol.iterator] = origSetIter;
+      }
+    }
+
+    nowMs += 2;
+    const updateStats = countIterations(() =>
+      pointers.update({
+        principal: targetPrincipal,
+        socketId: "socket-1",
+        update: { ...update, roomId: targetRoom },
+      }),
+    );
+    expect(updateStats.iterations).toBeLessThan(30);
+
+    const snapshotStats = countIterations(() => pointers.snapshot(targetRoom));
+    expect(snapshotStats.result.pointers).toHaveLength(entriesPerRoom);
+    expect(snapshotStats.iterations).toBeLessThan(20);
+
+    const leaseSnapshotStats = countIterations(() => pointers.leaseSnapshot(targetRoom));
+    expect(leaseSnapshotStats.result.leases).toHaveLength(entriesPerRoom);
+    expect(leaseSnapshotStats.iterations).toBeLessThan(20);
+
+    const removeSocketStats = countIterations(() => pointers.removeSocket("socket-1"));
+    expect(removeSocketStats.result).toHaveLength(1);
+    expect(removeSocketStats.iterations).toBeLessThan(10);
+
+    const removeSocketLeasesStats = countIterations(() => pointers.removeSocketLeases("socket-1"));
+    expect(removeSocketLeasesStats.result).toHaveLength(1);
+    expect(removeSocketLeasesStats.iterations).toBeLessThan(10);
+
+    // Stale socket disconnect must do 0 iterations
+    expect(countIterations(() => pointers.removeSocket("socket-1")).iterations).toBe(0);
+    expect(countIterations(() => pointers.removeSocketLeases("socket-1")).iterations).toBe(0);
+
+    // Expire all remaining entries and sweep
+    nowMs += 3_000;
+    expect(pointers.sweep()).toHaveLength(roomCount * entriesPerRoom - 1);
+    expect(pointers.sweepLeases()).toHaveLength(roomCount * entriesPerRoom - 1);
+
+    // Empty room maps and socket index entries must be pruned
+    const emptySweep = countIterations(() => pointers.sweep());
+    expect(emptySweep.result).toEqual([]);
+    expect(emptySweep.iterations).toBe(0);
+
+    const emptyLeaseSweep = countIterations(() => pointers.sweepLeases());
+    expect(emptyLeaseSweep.result).toEqual([]);
+    expect(emptyLeaseSweep.iterations).toBe(0);
+
+    expect(countIterations(() => pointers.removeSocket("socket-500")).iterations).toBe(0);
+    expect(countIterations(() => pointers.removeSocketLeases("socket-500")).iterations).toBe(0);
+  });
 });
