@@ -163,7 +163,7 @@ export function CreateRoomDialog({ onSubmit, onClose }: CreateRoomDialogProps): 
               ? "用户先申请，由你批准后加入。"
               : "由你发送邀请，受邀用户接受后加入。"}
         </p>
-        <div ref={feedbackRef} class="dialog-feedback" role="alert" tabIndex={-1}>
+        <div ref={feedbackRef} class="dialog-feedback" tabIndex={-1}>
           <ActionableStatus errorCode={errorCode} id="create-room-error" />
         </div>
         <div class="dialog-actions">

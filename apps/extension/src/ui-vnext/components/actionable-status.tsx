@@ -198,38 +198,53 @@ export interface ActionableStatusProps {
   readonly id?: string;
   readonly onAction?: (action: StatusRecoveryAction) => void;
   readonly pending?: boolean;
+  readonly live?: boolean;
 }
 
-export function ActionableStatus({
-  errorCode = null,
-  statusCode = null,
-  id,
-  onAction,
-  pending = false,
-}: ActionableStatusProps): preact.JSX.Element | null {
+export function ActionableStatus(props: ActionableStatusProps): preact.JSX.Element | null {
+  const { errorCode = null, statusCode = null, id, onAction, pending = false, live = true } = props;
   const definition = statusCode === null ? null : (STATUS_DEFINITIONS[statusCode] ?? null);
-  if (errorCode === null && definition === null) {
+  const errorText = errorCode === null ? "" : errorLabel(errorCode);
+  const statusText = errorCode === null && definition !== null ? definition.text : "";
+  const hasErrorChannel = live && ("errorCode" in props || !("statusCode" in props));
+  const hasStatusChannel = live && "statusCode" in props;
+  const showBanner = errorCode !== null || definition !== null;
+  if (!showBanner && !hasErrorChannel && !hasStatusChannel) {
     return null;
   }
   return (
-    <div
-      class={`inline-status ${errorCode === null ? "inline-status--info" : "inline-status--error"}`}
-      id={id}
-    >
-      <span>{errorCode === null ? definition!.text : errorLabel(errorCode)}</span>
-      {definition?.action !== null &&
-      definition?.action !== undefined &&
-      definition.actionLabel !== null &&
-      onAction !== undefined ? (
-        <button
-          class="text-button"
-          type="button"
-          disabled={pending}
-          onClick={() => onAction(definition.action!)}
+    <>
+      {showBanner ? (
+        <div
+          class={`inline-status ${errorCode === null ? "inline-status--info" : "inline-status--error"}`}
+          id={id}
         >
-          {pending ? "正在处理…" : definition.actionLabel}
-        </button>
+          <span>{errorCode === null ? definition!.text : errorText}</span>
+          {definition?.action !== null &&
+          definition?.action !== undefined &&
+          definition.actionLabel !== null &&
+          onAction !== undefined ? (
+            <button
+              class="text-button"
+              type="button"
+              disabled={pending}
+              onClick={() => onAction(definition.action!)}
+            >
+              {pending ? "正在处理…" : definition.actionLabel}
+            </button>
+          ) : null}
+        </div>
       ) : null}
-    </div>
+      {hasErrorChannel ? (
+        <div class="sr-only" role="alert" aria-atomic="true">
+          {errorText}
+        </div>
+      ) : null}
+      {hasStatusChannel ? (
+        <div class="sr-only" role="status" aria-atomic="true">
+          {statusText}
+        </div>
+      ) : null}
+    </>
   );
 }
