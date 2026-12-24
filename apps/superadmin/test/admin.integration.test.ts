@@ -5,6 +5,7 @@ import {
   AccountService,
   AdminService,
   createAccessTokenCodec,
+  PostgresIdentityRevocationPublisher,
 } from "@syncaction/identity";
 import { RoomService } from "@syncaction/rooms";
 import type { FastifyInstance } from "fastify";
@@ -55,6 +56,7 @@ beforeAll(async () => {
     db,
     totpEncryptionKey: new Uint8Array(32).fill(11),
     now: () => now,
+    revocationEvents: new PostgresIdentityRevocationPublisher(),
   });
   rooms = new RoomService({ db, now: () => now });
   app = await buildAdminApp({

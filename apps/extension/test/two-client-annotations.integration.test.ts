@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { createDatabase, migrateToLatest } from "@syncaction/database";
-import { AccountService, createAccessTokenCodec } from "@syncaction/identity";
+import {
+  AccountService,
+  createAccessTokenCodec,
+  IdentityRevocationEventBus,
+} from "@syncaction/identity";
 import {
   AnnotationSnapshotV2MessageSchema as AnnotationSnapshotMessageSchema,
   AnnotationSubmitV2Schema as AnnotationSubmitSchema,
@@ -453,6 +457,7 @@ async function startServer(): Promise<void> {
     db,
     accounts,
     rooms,
+    revocationEvents: new IdentityRevocationEventBus(),
     sequencer: new RoomSequencer({ db, now: () => fixedNow }),
     annotationHmacKey: new Uint8Array(32).fill(23),
     now: () => fixedNow,

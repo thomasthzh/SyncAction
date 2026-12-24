@@ -21,6 +21,7 @@ export interface UserTable {
   passwordHash: string;
   status: "PENDING" | "ACTIVE" | "SUSPENDED" | "REVOKED";
   passwordResetRequired: Generated<boolean>;
+  authorizationVersion: Generated<number>;
   createdAt: GeneratedTimestamp;
   updatedAt: GeneratedTimestamp;
 }
@@ -252,6 +253,20 @@ export interface PolicyAcceptanceTable {
   acceptedAt: GeneratedTimestamp;
 }
 
+export interface IdentityRevocationOutboxTable {
+  id: Generated<number>;
+  eventId: string;
+  eventType: "USER_REVOKED" | "USER_SESSIONS_REVOKED";
+  userId: string;
+  deviceId: string | null;
+  sessionId: string | null;
+  tokenFamilyId: string | null;
+  tokenFamilyIds: ColumnType<string[], string, string>;
+  authorizationVersion: number;
+  occurredAt: Timestamp;
+  createdAt: GeneratedTimestamp;
+}
+
 export interface Database {
   users: UserTable;
   deviceSessions: DeviceSessionTable;
@@ -275,6 +290,7 @@ export interface Database {
   roomJoinRequests: RoomJoinRequestTable;
   notifications: NotificationTable;
   policyAcceptances: PolicyAcceptanceTable;
+  identityRevocationOutbox: IdentityRevocationOutboxTable;
 }
 
 export type User = Selectable<UserTable>;

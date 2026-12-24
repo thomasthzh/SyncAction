@@ -2,6 +2,7 @@ import { createDatabase, migrateToLatest } from "@syncaction/database";
 import * as OTPAuth from "otpauth";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { AdminService } from "../src/admin-service.js";
+import { IdentityRevocationEventBus } from "../src/revocation-events.js";
 import { hashOpaqueToken } from "../src/tokens.js";
 
 const connectionString = process.env.TEST_DATABASE_URL;
@@ -43,6 +44,7 @@ beforeAll(async () => {
     db,
     totpEncryptionKey,
     now: () => now,
+    revocationEvents: new IdentityRevocationEventBus(),
   });
 });
 
@@ -259,6 +261,7 @@ describe("administrator login", () => {
       }),
       totpEncryptionKey,
       now: () => now,
+      revocationEvents: new IdentityRevocationEventBus(),
     });
     const holdingTransaction = db.transaction().execute(async (transaction) => {
       await transaction
@@ -373,6 +376,7 @@ describe("administrator onboarding", () => {
       db,
       totpEncryptionKey,
       now: () => clock,
+      revocationEvents: new IdentityRevocationEventBus(),
     });
     const administrator = await bootstrapOnboarding(onboardingService);
     const current = await onboardingService.login({
