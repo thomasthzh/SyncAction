@@ -862,6 +862,318 @@ describe("DrawingPageRuntime", () => {
     expect(requireStrokePath(harness.surface, ownUnlocked.strokeId).dataset.focused).toBe("true");
     harness.dispose();
   });
+
+  it("ignores Delete/Backspace in host open or closed Shadow DOM editable elements and respects defaultPrevented/isComposing", () => {
+    const harness = createHarness();
+    const ownUnlocked = stroke(1, currentUserId, false);
+    harness.runtime.renderConfirmed([ownUnlocked]);
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+    harness.runtime.cycleStroke(1);
+    harness.runtime.toggleFocusedStrokeSelection();
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([ownUnlocked.strokeId]);
+
+    // Host element with an open Shadow DOM containing an <input>, role="textbox", and contenteditable.
+    const openHost = document.createElement("div");
+    const openShadow = openHost.attachShadow({ mode: "open" });
+    const shadowInput = document.createElement("input");
+    const shadowTextbox = document.createElement("div");
+    shadowTextbox.setAttribute("role", "textbox");
+    shadowTextbox.tabIndex = 0;
+    const shadowEditable = document.createElement("div");
+    shadowEditable.setAttribute("contenteditable", "true");
+    shadowEditable.tabIndex = 0;
+    openShadow.append(shadowInput, shadowTextbox, shadowEditable);
+    document.body.append(openHost);
+
+    for (const editable of [shadowInput, shadowTextbox, shadowEditable]) {
+      editable.focus();
+      const event = new KeyboardEvent("keydown", {
+        key: "Backspace",
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      });
+      editable.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+    }
+
+    // Host element with a closed Shadow DOM containing an <input>.
+    const closedHost = document.createElement("div");
+    const closedShadow = closedHost.attachShadow({ mode: "closed" });
+    const closedInput = document.createElement("input");
+    closedShadow.append(closedInput);
+    document.body.append(closedHost);
+    closedInput.focus();
+    const closedEvent = new KeyboardEvent("keydown", {
+      key: "Delete",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    closedInput.dispatchEvent(closedEvent);
+    expect(closedEvent.defaultPrevented).toBe(false);
+    expect(harness.selections).toEqual([]);
+
+    // Inside toolbar: composing or already defaultPrevented Delete must be ignored.
+    const penButton = harness.surface.querySelector<HTMLButtonElement>('[data-tool="PEN"]')!;
+    penButton.focus();
+    const composingEvent = new KeyboardEvent("keydown", {
+      key: "Delete",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    penButton.dispatchEvent(composingEvent);
+    expect(composingEvent.defaultPrevented).toBe(false);
+
+    const preventedEvent = new KeyboardEvent("keydown", {
+      key: "Delete",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    preventedEvent.preventDefault();
+    penButton.dispatchEvent(preventedEvent);
+    expect(harness.selections).toEqual([]);
+
+    // Inside toolbar on a non-editable button: Delete works inside closed Shadow Root.
+    const deleteEvent = new KeyboardEvent("keydown", {
+      key: "Delete",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    penButton.dispatchEvent(deleteEvent);
+    expect(deleteEvent.defaultPrevented).toBe(true);
+    expect(harness.selections).toEqual([intent("DELETE", ownUnlocked)]);
+
+    openHost.remove();
+    closedHost.remove();
+    harness.dispose();
+  });
+
+  it("scopes Escape to drawing interactions and ignores repeat, defaultPrevented, and isComposing", () => {
+    const harness = createHarness();
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+
+    // Host modal/input Escape must not be intercepted or exit drawing mode.
+    const hostDialog = document.createElement("div");
+    hostDialog.setAttribute("role", "dialog");
+    const hostInput = document.createElement("input");
+    hostDialog.append(hostInput);
+    document.body.append(hostDialog);
+    hostInput.focus();
+
+    const hostEscape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    hostInput.dispatchEvent(hostEscape);
+    expect(hostEscape.defaultPrevented).toBe(false);
+    expect(harness.runtime.getState().active).toBe(true);
+
+    // Focus back on toolbar: IME composing and defaultPrevented Escape are ignored.
+    const penButton = harness.surface.querySelector<HTMLButtonElement>('[data-tool="PEN"]')!;
+    penButton.focus();
+    const composingEscape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    penButton.dispatchEvent(composingEscape);
+    expect(composingEscape.defaultPrevented).toBe(false);
+    expect(harness.runtime.getState().active).toBe(true);
+
+    // Active gesture: first Escape cancels, repeated Escape does not exit, fresh Escape exits.
+    harness.runtime.beginStroke(pointer(1, 150, 150, 0.5, harness.target));
+    penButton.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      }),
+    );
+    expect(harness.runtime.getState().active).toBe(true);
+    expect(harness.surface.querySelector('[role="status"]')?.textContent).toContain("已取消");
+
+    const repeatedEscape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      repeat: true,
+    });
+    penButton.dispatchEvent(repeatedEscape);
+    expect(repeatedEscape.defaultPrevented).toBe(false);
+    expect(harness.runtime.getState().active).toBe(true);
+
+    const exitEscape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    penButton.dispatchEvent(exitEscape);
+    expect(exitEscape.defaultPrevented).toBe(true);
+    expect(harness.runtime.getState().active).toBe(false);
+
+    hostDialog.remove();
+    harness.dispose();
+  });
+
+  it("does not misclassify a drag-out-and-return gesture as a single-click selection", () => {
+    const harness = createHarness();
+    const ownUnlocked = stroke(1, currentUserId, false);
+    harness.runtime.renderConfirmed([ownUnlocked]);
+    harness.runtime.handleCommand({ type: "SET_TOOL", tool: "SELECT" });
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+
+    // Pre-select ownUnlocked.
+    harness.runtime.beginStroke(pointer(31, 240, 190, 0.5, harness.target));
+    harness.runtime.endStroke(pointer(31, 240, 190, 0.5));
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([ownUnlocked.strokeId]);
+
+    // Drag far away (> 6px) from ownUnlocked and return within 2px of start point.
+    // Because hasDragged is irreversible, it must NOT toggle-deselect ownUnlocked as a click.
+    harness.runtime.beginStroke(pointer(32, 240, 190, 0.5, harness.target));
+    harness.runtime.continueStroke(pointer(32, 340, 290, 0.5));
+    harness.runtime.continueStroke(pointer(32, 241, 191, 0.5));
+    harness.runtime.endStroke(pointer(32, 241, 191, 0.5));
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([ownUnlocked.strokeId]);
+    harness.dispose();
+  });
+
+  it("avoids single-pointer selection races when strokes are deleted or added between pointerdown and pointerup", () => {
+    const harness = createHarness();
+    const first = stroke(1, currentUserId, false);
+    const second = stroke(2, currentUserId, false);
+    harness.runtime.renderConfirmed([first, second]);
+    harness.runtime.handleCommand({ type: "SET_TOOL", tool: "SELECT" });
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+
+    // Select second stroke first.
+    harness.runtime.beginStroke(pointer(41, 590, 310, 0.5, harness.target));
+    harness.runtime.endStroke(pointer(41, 590, 310, 0.5));
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([second.strokeId]);
+
+    // Press on first stroke, then remote deletes first stroke before pointerup.
+    harness.runtime.beginStroke(pointer(42, 240, 190, 0.5, harness.target));
+    harness.runtime.applyCommitted([
+      committed(10, {
+        type: "stroke.delete",
+        items: [{ strokeId: first.strokeId, expectedVersion: first.version }],
+      }),
+    ]);
+    harness.runtime.endStroke(pointer(42, 240, 190, 0.5));
+    // Must not treat vanished target as blank-space click that clears second's selection.
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([second.strokeId]);
+
+    // Press on blank space, then remote adds a stroke at that coordinate before pointerup.
+    harness.runtime.beginStroke(pointer(43, 240, 190, 0.5, harness.target));
+    harness.runtime.renderConfirmed([first, second]);
+    harness.runtime.endStroke(pointer(43, 240, 190, 0.5));
+    // Must not accidentally select the newly arrived stroke.
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([second.strokeId]);
+    harness.dispose();
+  });
+
+  it("restores focus into nested open Shadow DOM and skips disabled, hidden, or inert elements", () => {
+    const outerHost = document.createElement("div");
+    const outerShadow = outerHost.attachShadow({ mode: "open" });
+    const innerHost = document.createElement("div");
+    const innerShadow = innerHost.attachShadow({ mode: "open" });
+    const innerButton = document.createElement("button");
+    innerButton.textContent = "Nested button";
+    innerShadow.append(innerButton);
+    outerShadow.append(innerHost);
+    document.body.append(outerHost);
+
+    innerButton.focus();
+    expect(innerShadow.activeElement).toBe(innerButton);
+
+    const harness = createHarness();
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+    harness.runtime.handleCommand({ type: "EXIT" });
+    expect(innerShadow.activeElement).toBe(innerButton);
+
+    // If previously focused element becomes disabled, hidden, or inert before exit, do not focus it.
+    for (const mutate of [
+      () => {
+        innerButton.disabled = true;
+      },
+      () => {
+        innerButton.disabled = false;
+        innerButton.hidden = true;
+      },
+      () => {
+        innerButton.hidden = false;
+        outerHost.setAttribute("inert", "");
+      },
+    ]) {
+      innerButton.disabled = false;
+      innerButton.hidden = false;
+      outerHost.removeAttribute("inert");
+      innerButton.focus();
+      const focusSpy = vi.spyOn(innerButton, "focus");
+      harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+      mutate();
+      harness.runtime.handleCommand({ type: "EXIT" });
+      expect(focusSpy).not.toHaveBeenCalled();
+      focusSpy.mockRestore();
+    }
+
+    outerHost.remove();
+    harness.dispose();
+  });
+
+  it("only cancels active gestures for matching pointerId on pointercancel and avoids stale notice resurrection", () => {
+    const harness = createHarness();
+    const ownUnlocked = stroke(1, currentUserId, false);
+    harness.runtime.renderConfirmed([ownUnlocked]);
+    harness.runtime.handleCommand({ type: "SET_TOOL", tool: "SELECT" });
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+
+    // Start selection with pointer 51, cancel unrelated pointer 99 -> selection stays active.
+    harness.runtime.beginStroke(pointer(51, 240, 190, 0.5, harness.target));
+    harness.surface.dispatchEvent(new PointerEvent("pointercancel", { pointerId: 99 }));
+    harness.runtime.endStroke(pointer(51, 240, 190, 0.5));
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([ownUnlocked.strokeId]);
+
+    // Start selection with pointer 52, cancel matching pointer 52 -> gesture cancelled.
+    harness.runtime.beginStroke(pointer(52, 240, 190, 0.5, harness.target));
+    harness.surface.dispatchEvent(new PointerEvent("pointercancel", { pointerId: 52 }));
+    harness.runtime.endStroke(pointer(52, 240, 190, 0.5));
+    expect(harness.runtime.getState().selectedStrokeIds).toEqual([ownUnlocked.strokeId]);
+
+    // Persistent draft error clears stale one-time status message so resolving error does not resurrect it.
+    const notice = harness.surface.querySelector('[role="status"]')!;
+    expect(notice.textContent).toContain("已选中");
+    const draft: AnnotationStrokeDraft = {
+      strokeId: strokeId(9),
+      frameKey: "top",
+      anchor: ownUnlocked.anchor,
+      points: ownUnlocked.points,
+      rgb: ownUnlocked.rgb,
+      width: ownUnlocked.width,
+    };
+    harness.runtime.renderDraft(draft, "ERROR", true);
+    expect(notice.textContent).toBe("1 条涂鸦未发送");
+    harness.runtime.renderConfirmed([ownUnlocked]);
+    expect(notice.textContent).toBe("");
+
+    // Re-activating drawing mode clears stale exit announcement.
+    harness.runtime.handleCommand({ type: "EXIT" });
+    expect(notice.textContent).toContain("已退出画笔模式");
+    harness.runtime.handleCommand({ type: "TOGGLE_PEN" });
+    expect(notice.textContent).toBe("");
+    harness.dispose();
+  });
 });
 
 function createHarness(

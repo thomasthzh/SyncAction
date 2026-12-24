@@ -116,6 +116,8 @@ interface ActiveSelection {
   startY: number;
   endX: number;
   endY: number;
+  hasDragged: boolean;
+  initialHitStrokeId: string | null;
 }
 
 interface RenderedGeometry {
@@ -199,6 +201,7 @@ export class DrawingPageRuntime {
   #focusedStrokeId: string | null = null;
   #statusMessage = "";
   #keyDownAttached = false;
+  readonly #handledKeyEvents = new WeakSet<Event>();
   #frameHandle: unknown;
   #framePending = false;
   #previewFrameHandle: unknown;
@@ -251,6 +254,7 @@ export class DrawingPageRuntime {
     this.#style.textContent = DRAWING_STYLES;
     this.#root = this.#document.createElement("div");
     this.#root.className = "syncaction-drawing-root";
+    this.#root.tabIndex = -1;
     this.#svg = this.#document.createElementNS(SVG_NAMESPACE, "svg");
     this.#svg.classList.add("syncaction-drawing-canvas");
     this.#svg.setAttribute("aria-label", "页面涂鸦");
@@ -279,12 +283,22 @@ export class DrawingPageRuntime {
       ) {
         return;
       }
+      if (this.#active && typeof this.#root.focus === "function") {
+        this.#root.focus({ preventScroll: true });
+      }
       this.beginStroke(pointerSample(event as PointerEvent));
     };
     this.#pointerMoveListener = (event) =>
       this.continueStroke(pointerSample(event as PointerEvent));
     this.#pointerUpListener = (event) => this.endStroke(pointerSample(event as PointerEvent));
-    this.#pointerCancelListener = () => this.#cancelGesture();
+    this.#pointerCancelListener = (event) => {
+      const pointerId = (event as PointerEvent).pointerId;
+      if (typeof pointerId === "number") {
+        this.#cancelGesture(pointerId);
+      } else {
+        this.#cancelGesture();
+      }
+    };
     this.#keyDownListener = (event) => this.#handleKeyDown(event as KeyboardEvent);
     this.#repositionListener = () => this.#scheduleReproject();
     this.#surface.addEventListener("pointerdown", this.#pointerDownListener);
@@ -398,12 +412,15 @@ export class DrawingPageRuntime {
       return;
     }
     if (this.#tool === "SELECT") {
+      const initialHit = this.hitTest(sample.clientX, sample.clientY);
       this.#activeSelection = {
         pointerId: sample.pointerId,
         startX: sample.clientX,
         startY: sample.clientY,
         endX: sample.clientX,
         endY: sample.clientY,
+        hasDragged: false,
+        initialHitStrokeId: initialHit?.strokeId ?? null,
       };
       this.#renderLasso();
       return;
@@ -414,12 +431,12 @@ export class DrawingPageRuntime {
       sample.target ??
       this.#elementAtPoint(sample.clientX, sample.clientY);
     if (target instanceof HTMLIFrameElement) {
-      this.#notice.textContent = "此框架未授权，无法绘制";
+      this.#announce("此框架未授权，无法绘制", { overridePersistent: true });
       return;
     }
     const anchor = captureAnnotationAnchor(this.#anchorEnvironment, target);
     if (anchor === null) {
-      this.#notice.textContent = "当前区域无法建立安全锚点";
+      this.#announce("当前区域无法建立安全锚点", { overridePersistent: true });
       return;
     }
     const resolution = resolveAnnotationAnchor(this.#anchorEnvironment, {
@@ -427,7 +444,7 @@ export class DrawingPageRuntime {
       frameKey: this.#context.frameKey,
     });
     if (resolution.state !== "LOCATED") {
-      this.#notice.textContent = "当前区域无法定位";
+      this.#announce("当前区域无法定位", { overridePersistent: true });
       return;
     }
     const previewId = this.#createId();
@@ -455,6 +472,15 @@ export class DrawingPageRuntime {
     if (this.#activeSelection !== null && this.#activeSelection.pointerId === sample.pointerId) {
       this.#activeSelection.endX = sample.clientX;
       this.#activeSelection.endY = sample.clientY;
+      if (
+        !this.#activeSelection.hasDragged &&
+        Math.hypot(
+          sample.clientX - this.#activeSelection.startX,
+          sample.clientY - this.#activeSelection.startY,
+        ) > CLICK_SELECTION_THRESHOLD_PX
+      ) {
+        this.#activeSelection.hasDragged = true;
+      }
       this.#renderLasso();
       return;
     }
@@ -493,15 +519,22 @@ export class DrawingPageRuntime {
         sample.clientX - selection.startX,
         sample.clientY - selection.startY,
       );
+      const hasDragged = selection.hasDragged || dragDistance > CLICK_SELECTION_THRESHOLD_PX;
       const rectangle = selectionRectangle(selection);
       this.#activeSelection = null;
       this.#lasso?.remove();
       this.#lasso = null;
-      if (dragDistance <= CLICK_SELECTION_THRESHOLD_PX) {
+      if (!hasDragged) {
         const hit = this.hitTest(sample.clientX, sample.clientY);
-        if (hit !== null) {
-          this.#toggleStrokeSelection(hit.strokeId);
-        } else if (this.#selected.size > 0) {
+        if (selection.initialHitStrokeId !== null) {
+          if (
+            hit !== null &&
+            hit.strokeId === selection.initialHitStrokeId &&
+            this.#confirmed.has(selection.initialHitStrokeId)
+          ) {
+            this.#toggleStrokeSelection(hit.strokeId);
+          }
+        } else if (hit === null && this.#selected.size > 0) {
           this.clearSelection();
         }
         return;
@@ -753,11 +786,12 @@ export class DrawingPageRuntime {
         this.#selected.add(stroke.strokeId);
       }
     }
-    if (this.#active) {
-      this.#statusMessage =
-        this.#selected.size > 0 ? `已选中 ${String(this.#selected.size)} 条涂鸦` : "未选中任何涂鸦";
-    }
     this.#renderAll();
+    if (this.#active) {
+      this.#announce(
+        this.#selected.size > 0 ? `已选中 ${String(this.#selected.size)} 条涂鸦` : "未选中任何涂鸦",
+      );
+    }
     return [...this.#selected];
   }
 
@@ -779,8 +813,8 @@ export class DrawingPageRuntime {
     const nextId = strokeIds[nextIndex]!;
     this.#focusedStrokeId = nextId;
     const stroke = this.#confirmed.get(nextId)!;
-    this.#statusMessage = this.#describeFocusedStroke(stroke, nextIndex + 1, strokeIds.length);
     this.#renderAll();
+    this.#announce(this.#describeFocusedStroke(stroke, nextIndex + 1, strokeIds.length));
     return nextId;
   }
 
@@ -798,19 +832,20 @@ export class DrawingPageRuntime {
         this.#selected.add(stroke.strokeId);
       }
     }
-    this.#statusMessage =
+    this.#renderAll();
+    this.#announce(
       this.#selected.size > 0
         ? `已全选 ${String(this.#selected.size)} 条可操作涂鸦`
-        : "当前无可操作涂鸦";
-    this.#renderAll();
+        : "当前无可操作涂鸦",
+    );
     return [...this.#selected];
   }
 
   public clearSelection(): void {
     const activeBefore = this.#getActiveElement();
     this.#selected.clear();
-    this.#statusMessage = "已清除选择";
     this.#renderAll();
+    this.#announce("已清除选择");
     if (
       activeBefore !== null &&
       this.#toolbar !== null &&
@@ -1025,12 +1060,7 @@ export class DrawingPageRuntime {
       this.#renderedPreviews.set(key, rendered);
     }
     const errors = [...this.#drafts.values()].filter((draft) => draft.status === "ERROR").length;
-    this.#notice.textContent =
-      errors > 0
-        ? `${String(errors)} 条涂鸦未发送`
-        : this.#unlocatableCount > 0
-          ? `${String(this.#unlocatableCount)} 条涂鸦无法定位`
-          : this.#statusMessage;
+    this.#syncNotice(errors);
     this.#syncToolbar();
     this.#refreshInteraction();
     const pendingDraftCount = [...this.#drafts.values()].filter(
@@ -1320,13 +1350,13 @@ export class DrawingPageRuntime {
     const undo = toolbarButton(this.#document, "撤销未提交");
     undo.addEventListener("click", () => {
       void this.undoUnsubmitted().catch(() => {
-        this.#notice.textContent = "无法撤销：本地草稿尚未安全删除";
+        this.#announce("无法撤销：本地草稿尚未安全删除", { overridePersistent: true });
       });
     });
     const retry = toolbarButton(this.#document, "重试未发送");
     retry.addEventListener("click", () => {
       void this.retryFailed().catch(() => {
-        this.#notice.textContent = "重试失败：本地草稿仍已保留";
+        this.#announce("重试失败：本地草稿仍已保留", { overridePersistent: true });
       });
     });
     const exit = toolbarButton(this.#document, "退出画笔");
@@ -1438,6 +1468,8 @@ export class DrawingPageRuntime {
   #activate(): void {
     this.#previouslyFocused = this.#capturePreviouslyFocused();
     this.#active = true;
+    this.#statusMessage = "";
+    this.#syncNotice();
     this.#mountToolbar();
     this.#syncToolbar();
     this.#attachKeyDownListener();
@@ -1450,6 +1482,7 @@ export class DrawingPageRuntime {
       return;
     }
     this.#keyDownAttached = true;
+    this.#surface.addEventListener("keydown", this.#keyDownListener);
     this.#window.addEventListener("keydown", this.#keyDownListener);
   }
 
@@ -1458,6 +1491,7 @@ export class DrawingPageRuntime {
       return;
     }
     this.#keyDownAttached = false;
+    this.#surface.removeEventListener("keydown", this.#keyDownListener);
     this.#window.removeEventListener("keydown", this.#keyDownListener);
   }
 
@@ -1465,14 +1499,32 @@ export class DrawingPageRuntime {
     if (this.#disposed || !this.#active) {
       return;
     }
+    if (this.#handledKeyEvents.has(event)) {
+      return;
+    }
+    this.#handledKeyEvents.add(event);
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+      return;
+    }
+    const inDrawingScope = this.#isEventInDrawingScope(event);
     if (event.key === "Escape") {
+      if (event.repeat) {
+        return;
+      }
+      const hasActiveGesture = this.#activePen !== null || this.#activeSelection !== null;
+      if (!inDrawingScope && !(hasActiveGesture && this.#isNeutralWindowEvent(event))) {
+        return;
+      }
       event.preventDefault();
-      if (this.#activePen !== null || this.#activeSelection !== null) {
+      if (hasActiveGesture) {
         this.#cancelGesture();
         this.#announce("已取消当前操作");
         return;
       }
       this.#exit();
+      return;
+    }
+    if (!inDrawingScope) {
       return;
     }
     if (this.#isEventInToolbar(event)) {
@@ -1512,9 +1564,14 @@ export class DrawingPageRuntime {
         return;
       }
     }
-    if ((event.key === "Delete" || event.key === "Backspace") && this.#selected.size > 0) {
-      const active = this.#getActiveElement();
-      if (active !== null && isEditableElement(active)) {
+    if (
+      (event.key === "Delete" || event.key === "Backspace") &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      this.#selected.size > 0
+    ) {
+      if (this.#hasEditableTarget(event)) {
         return;
       }
       event.preventDefault();
@@ -1539,8 +1596,10 @@ export class DrawingPageRuntime {
     const strokeIds = [...this.#confirmed.keys()];
     const index = strokeIds.indexOf(strokeId) + 1;
     const prefix = selected ? "已选中" : "已取消选中";
-    this.#statusMessage = `${prefix}第 ${String(index)}/${String(strokeIds.length)} 条涂鸦，当前共选中 ${String(this.#selected.size)} 条`;
     this.#renderAll();
+    this.#announce(
+      `${prefix}第 ${String(index)}/${String(strokeIds.length)} 条涂鸦，当前共选中 ${String(this.#selected.size)} 条`,
+    );
     return selected;
   }
 
@@ -1550,11 +1609,32 @@ export class DrawingPageRuntime {
     return `第 ${String(index)}/${String(total)} 条涂鸦（${lockState}，${selectState}），当前共选中 ${String(this.#selected.size)} 条`;
   }
 
-  #announce(message: string): void {
+  #announce(message: string, options?: { overridePersistent?: boolean }): void {
     this.#statusMessage = message;
-    const errors = [...this.#drafts.values()].filter((draft) => draft.status === "ERROR").length;
-    if (errors === 0) {
-      this.#notice.textContent = message;
+    if (options?.overridePersistent === true) {
+      if (this.#notice.textContent !== message) {
+        this.#notice.textContent = message;
+      }
+      return;
+    }
+    this.#syncNotice();
+  }
+
+  #syncNotice(
+    errors = [...this.#drafts.values()].filter((draft) => draft.status === "ERROR").length,
+  ): void {
+    let nextNotice: string;
+    if (errors > 0) {
+      this.#statusMessage = "";
+      nextNotice = `${String(errors)} 条涂鸦未发送`;
+    } else if (this.#unlocatableCount > 0) {
+      this.#statusMessage = "";
+      nextNotice = `${String(this.#unlocatableCount)} 条涂鸦无法定位`;
+    } else {
+      nextNotice = this.#statusMessage;
+    }
+    if (this.#notice.textContent !== nextNotice) {
+      this.#notice.textContent = nextNotice;
     }
   }
 
@@ -1576,31 +1656,104 @@ export class DrawingPageRuntime {
   }
 
   #capturePreviouslyFocused(): FocusableElement | null {
-    const active = this.#document.activeElement;
+    const rootActive = this.#document.activeElement;
     if (
-      active === null ||
-      active === this.#document.body ||
-      active === this.#document.documentElement
+      rootActive === null ||
+      rootActive === this.#document.body ||
+      rootActive === this.#document.documentElement
     ) {
       return null;
     }
     const root = this.#surface.getRootNode();
     const shadowHost = root !== this.#document && "host" in root ? (root as ShadowRoot).host : null;
-    if (active === shadowHost || this.#surface.contains(active)) {
+    if (rootActive === shadowHost || this.#surface.contains(rootActive)) {
+      return null;
+    }
+    const active = getDeepActiveElement(this.#document);
+    if (
+      active === null ||
+      active === shadowHost ||
+      active === this.#document.body ||
+      active === this.#document.documentElement ||
+      this.#surface.contains(active)
+    ) {
       return null;
     }
     return isFocusableElement(active) ? active : null;
   }
 
-  #getActiveElement(): Element | null {
+  #getSurfaceActiveElement(): Element | null {
     const root = this.#surface.getRootNode();
     if (root !== this.#document && "activeElement" in root) {
       const shadowActive = (root as ShadowRoot).activeElement;
-      if (shadowActive !== null) {
+      if (shadowActive !== null && this.#surface.contains(shadowActive)) {
         return shadowActive;
       }
     }
-    return this.#document.activeElement;
+    const docActive = this.#document.activeElement;
+    if (docActive !== null && this.#surface.contains(docActive)) {
+      return docActive;
+    }
+    return null;
+  }
+
+  #getActiveElement(): Element | null {
+    const surfaceActive = this.#getSurfaceActiveElement();
+    if (surfaceActive !== null) {
+      return surfaceActive;
+    }
+    return getDeepActiveElement(this.#document);
+  }
+
+  #isNeutralWindowEvent(event: KeyboardEvent): boolean {
+    const target = event.target;
+    return (
+      target === null ||
+      target === this.#window ||
+      target === this.#document.defaultView ||
+      (target === event.currentTarget && !(target instanceof Node)) ||
+      target === this.#document ||
+      target === this.#document.body ||
+      target === this.#document.documentElement
+    );
+  }
+
+  #isEventInDrawingScope(event: KeyboardEvent): boolean {
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    const root = this.#surface.getRootNode();
+    const shadowRoot = root !== this.#document && "host" in root ? (root as ShadowRoot) : null;
+    const shadowHost = shadowRoot?.host ?? null;
+    for (const node of path) {
+      if (
+        node === this.#surface ||
+        node === this.#root ||
+        (this.#toolbar !== null && node === this.#toolbar) ||
+        (shadowHost !== null && node === shadowHost)
+      ) {
+        return true;
+      }
+    }
+    if (event.target instanceof Node && this.#surface.contains(event.target)) {
+      return true;
+    }
+    if (this.#isNeutralWindowEvent(event)) {
+      return this.#getSurfaceActiveElement() !== null;
+    }
+    return false;
+  }
+
+  #hasEditableTarget(event: KeyboardEvent): boolean {
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    for (const node of path) {
+      if (node instanceof Element && isEditableElement(node)) {
+        return true;
+      }
+    }
+    if (event.target instanceof Element && isEditableElement(event.target)) {
+      return true;
+    }
+    const active = this.#getActiveElement();
+    return active !== null && isEditableElement(active);
   }
 
   #isEventInToolbar(event: KeyboardEvent): boolean {
@@ -1610,15 +1763,19 @@ export class DrawingPageRuntime {
     if (typeof event.composedPath === "function" && event.composedPath().includes(this.#toolbar)) {
       return true;
     }
-    const active = this.#getActiveElement();
+    const active = this.#getSurfaceActiveElement();
     return active !== null && this.#toolbar.contains(active);
   }
 
-  #cancelGesture(): void {
-    this.#activePen = null;
-    this.#activeSelection = null;
-    this.#lasso?.remove();
-    this.#lasso = null;
+  #cancelGesture(pointerId?: number): void {
+    if (pointerId === undefined || this.#activePen?.pointerId === pointerId) {
+      this.#activePen = null;
+    }
+    if (pointerId === undefined || this.#activeSelection?.pointerId === pointerId) {
+      this.#activeSelection = null;
+      this.#lasso?.remove();
+      this.#lasso = null;
+    }
   }
 
   #exit(): void {
@@ -1641,7 +1798,7 @@ export class DrawingPageRuntime {
     }
     const previous = this.#previouslyFocused;
     this.#previouslyFocused = null;
-    if (wasActive && !this.#disposed && previous !== null && previous.isConnected) {
+    if (wasActive && !this.#disposed && previous !== null && isFocusableElement(previous)) {
       previous.focus();
     }
     this.#emitStateReport();
@@ -1863,13 +2020,78 @@ function isActionableStroke(
 
 type FocusableElement = Element & { focus: () => void };
 
+function getDeepActiveElement(doc: Document): Element | null {
+  let active: Element | null = doc.activeElement;
+  while (
+    active !== null &&
+    active.shadowRoot !== null &&
+    active.shadowRoot.activeElement !== null
+  ) {
+    const next = active.shadowRoot.activeElement;
+    if (next === active) {
+      break;
+    }
+    active = next;
+  }
+  return active;
+}
+
+function isElementHiddenOrInert(element: Element): boolean {
+  let current: Element | null = element;
+  const view = element.ownerDocument?.defaultView ?? null;
+  while (current !== null) {
+    if (
+      (current as HTMLElement).hidden === true ||
+      current.hasAttribute("hidden") ||
+      (current as HTMLElement & { inert?: boolean }).inert === true ||
+      current.hasAttribute("inert")
+    ) {
+      return true;
+    }
+    const inlineStyle = (current as HTMLElement).style;
+    if (inlineStyle?.display === "none" || inlineStyle?.visibility === "hidden") {
+      return true;
+    }
+    if (view !== null && typeof view.getComputedStyle === "function") {
+      const computed = view.getComputedStyle(current);
+      if (computed.display === "none" || computed.visibility === "hidden") {
+        return true;
+      }
+    }
+    const parent: Element | null = current.parentElement;
+    if (parent !== null) {
+      current = parent;
+    } else {
+      const root = current.getRootNode();
+      current = root !== current.ownerDocument && "host" in root ? (root as ShadowRoot).host : null;
+    }
+  }
+  return false;
+}
+
 function isFocusableElement(element: Element): element is FocusableElement {
-  return typeof (element as Partial<FocusableElement>).focus === "function";
+  if (typeof (element as Partial<FocusableElement>).focus !== "function" || !element.isConnected) {
+    return false;
+  }
+  if ((element as HTMLButtonElement).disabled === true || element.hasAttribute("disabled")) {
+    return false;
+  }
+  if (isElementHiddenOrInert(element)) {
+    return false;
+  }
+  return true;
 }
 
 function isEditableElement(element: Element): boolean {
   const tag = element.tagName.toLowerCase();
   if (tag === "input" || tag === "textarea" || tag === "select") {
+    return true;
+  }
+  if (element.getAttribute("role")?.toLowerCase() === "textbox") {
+    return true;
+  }
+  const contentEditable = element.getAttribute("contenteditable");
+  if (contentEditable !== null && contentEditable.toLowerCase() !== "false") {
     return true;
   }
   return (element as HTMLElement).isContentEditable === true;
@@ -1998,6 +2220,9 @@ const DRAWING_STYLES = `
     color: white;
     pointer-events: none;
     font: 500 12px/1.35 ui-rounded, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .syncaction-drawing-root:focus {
+    outline: none;
   }
   .syncaction-drawing-canvas {
     position: absolute;
