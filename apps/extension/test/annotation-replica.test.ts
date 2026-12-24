@@ -7,9 +7,10 @@ import {
   AnnotationStrokeDraftV2Schema as AnnotationStrokeDraftSchema,
   type AnnotationOperationV2 as AnnotationOperation,
 } from "@syncaction/protocol";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AnnotationReplica,
+  AnnotationReplicaRecordSchema,
   annotationReplicaStorageKey,
   type AnnotationReplicaStorageArea,
 } from "../src/annotation-replica.js";
@@ -663,5 +664,305 @@ describe("AnnotationReplica recovery and isolation", () => {
     expect(quarantined.quarantineReason).toBe("CORRUPT_ANNOTATION_REPLICA");
     expect(area.values.get(durableTabKey)).toEqual(durableTabReplica);
     expect(area.writes.every((write) => write.key !== durableTabKey)).toBe(true);
+  });
+
+  it("batches multi-operation deltas with mixed create, lock, unlock, delete, outbox, and rejected-draft reconciliation", async () => {
+    const strokeAId = "018f8f8e-4b5c-7d6e-8f90-123456789e01";
+    const strokeBId = "018f8f8e-4b5c-7d6e-8f90-123456789e02";
+    const strokeCId = "018f8f8e-4b5c-7d6e-8f90-123456789e03";
+    const strokeDId = "018f8f8e-4b5c-7d6e-8f90-123456789e04";
+    const strokeEId = "018f8f8e-4b5c-7d6e-8f90-123456789e05";
+
+    const createCOpId = "018f8f8e-4b5c-7d6e-8f90-123456789f01";
+    const createDOpId = "018f8f8e-4b5c-7d6e-8f90-123456789f02";
+    const lockAOpId = "018f8f8e-4b5c-7d6e-8f90-123456789f03";
+    const unlockAOpId = "018f8f8e-4b5c-7d6e-8f90-123456789f04";
+    const lockCOpId = "018f8f8e-4b5c-7d6e-8f90-123456789f05";
+    const deleteBOpId = "018f8f8e-4b5c-7d6e-8f90-123456789f06";
+    const unrelatedOpId = "018f8f8e-4b5c-7d6e-8f90-123456789f07";
+
+    const draftA = AnnotationStrokeDraftSchema.parse({ ...draft, strokeId: strokeAId });
+    const draftB = AnnotationStrokeDraftSchema.parse({ ...draft, strokeId: strokeBId });
+    const draftC = AnnotationStrokeDraftSchema.parse({ ...draft, strokeId: strokeCId });
+    const draftD = AnnotationStrokeDraftSchema.parse({ ...draft, strokeId: strokeDId });
+    const draftE = AnnotationStrokeDraftSchema.parse({ ...draft, strokeId: strokeEId });
+
+    await replica.applySnapshot(
+      AnnotationSnapshotMessageSchema.parse({
+        type: "annotation.snapshot.v2",
+        protocolVersion: 1,
+        ...context,
+        pageKey,
+        annotationSeq: 1,
+        strokes: [
+          {
+            ...draftA,
+            authorUserId: actorUserId,
+            lockedAtServerMs: null,
+            version: 1,
+            createdAtServerMs: now,
+            deletedAtServerMs: null,
+          },
+          {
+            ...draftB,
+            authorUserId: otherUserId,
+            lockedAtServerMs: null,
+            version: 1,
+            createdAtServerMs: now,
+            deletedAtServerMs: null,
+          },
+        ],
+      }),
+    );
+
+    await replica.enqueueFinalOperation({
+      roomId,
+      pageKey,
+      clientOpId: createCOpId,
+      operation: { type: "stroke.create", stroke: draftC },
+      localDraft: draftC,
+    });
+    await replica.enqueueFinalOperation({
+      roomId,
+      pageKey,
+      clientOpId: createDOpId,
+      operation: { type: "stroke.create", stroke: draftD },
+      localDraft: draftD,
+    });
+    await replica.enqueueFinalOperation({
+      roomId,
+      pageKey,
+      clientOpId: deleteBOpId,
+      operation: { type: "stroke.delete", items: [{ strokeId: strokeBId, expectedVersion: 1 }] },
+      frameKey: "top",
+    });
+    await replica.enqueueFinalOperation({
+      roomId,
+      pageKey,
+      clientOpId: unrelatedOpId,
+      operation: { type: "stroke.create", stroke: draftE },
+      localDraft: draftE,
+    });
+
+    const delta = AnnotationDeltaMessageSchema.parse({
+      type: "annotation.delta.v2",
+      protocolVersion: 1,
+      ...context,
+      pageKey,
+      fromAnnotationSeq: 1,
+      toAnnotationSeq: 7,
+      operations: [
+        AnnotationCommittedOperationSchema.parse({
+          type: "annotation.committed.v2",
+          protocolVersion: 1,
+          clientOpId: createCOpId,
+          roomId,
+          pageKey,
+          annotationSeq: 2,
+          actorUserId,
+          operation: { type: "stroke.create", stroke: draftC },
+          results: [{ strokeId: strokeCId, accepted: true, code: null, version: 1 }],
+          createdAtServerMs: now + 20,
+        }),
+        AnnotationCommittedOperationSchema.parse({
+          type: "annotation.committed.v2",
+          protocolVersion: 1,
+          clientOpId: createDOpId,
+          roomId,
+          pageKey,
+          annotationSeq: 3,
+          actorUserId,
+          operation: { type: "stroke.create", stroke: draftD },
+          results: [
+            {
+              strokeId: strokeDId,
+              accepted: false,
+              code: "STROKE_PERMISSION_DENIED",
+              version: null,
+            },
+          ],
+          createdAtServerMs: now + 30,
+        }),
+        AnnotationCommittedOperationSchema.parse({
+          type: "annotation.committed.v2",
+          protocolVersion: 1,
+          clientOpId: lockAOpId,
+          roomId,
+          pageKey,
+          annotationSeq: 4,
+          actorUserId,
+          operation: { type: "stroke.lock", items: [{ strokeId: strokeAId, expectedVersion: 1 }] },
+          results: [{ strokeId: strokeAId, accepted: true, code: null, version: 2 }],
+          createdAtServerMs: now + 40,
+        }),
+        AnnotationCommittedOperationSchema.parse({
+          type: "annotation.committed.v2",
+          protocolVersion: 1,
+          clientOpId: unlockAOpId,
+          roomId,
+          pageKey,
+          annotationSeq: 5,
+          actorUserId,
+          operation: {
+            type: "stroke.unlock",
+            items: [{ strokeId: strokeAId, expectedVersion: 2 }],
+          },
+          results: [{ strokeId: strokeAId, accepted: true, code: null, version: 3 }],
+          createdAtServerMs: now + 50,
+        }),
+        AnnotationCommittedOperationSchema.parse({
+          type: "annotation.committed.v2",
+          protocolVersion: 1,
+          clientOpId: lockCOpId,
+          roomId,
+          pageKey,
+          annotationSeq: 6,
+          actorUserId,
+          operation: { type: "stroke.lock", items: [{ strokeId: strokeCId, expectedVersion: 1 }] },
+          results: [{ strokeId: strokeCId, accepted: true, code: null, version: 2 }],
+          createdAtServerMs: now + 60,
+        }),
+        AnnotationCommittedOperationSchema.parse({
+          type: "annotation.committed.v2",
+          protocolVersion: 1,
+          clientOpId: deleteBOpId,
+          roomId,
+          pageKey,
+          annotationSeq: 7,
+          actorUserId,
+          operation: {
+            type: "stroke.delete",
+            items: [{ strokeId: strokeBId, expectedVersion: 1 }],
+          },
+          results: [{ strokeId: strokeBId, accepted: true, code: null, version: 2 }],
+          createdAtServerMs: now + 70,
+        }),
+      ],
+    });
+
+    const result = await replica.applyDelta(delta);
+
+    expect(result.kind).toBe("APPLIED");
+    expect(result.record.mode).toBe("SYNCED");
+    expect(result.record.confirmedSnapshot?.annotationSeq).toBe(7);
+    expect(result.record.confirmedSnapshot?.strokes.map((s) => s.strokeId)).toEqual([
+      strokeAId,
+      strokeCId,
+    ]);
+    expect(result.record.confirmedSnapshot?.strokes[0]).toMatchObject({
+      strokeId: strokeAId,
+      version: 3,
+      lockedAtServerMs: null,
+    });
+    expect(result.record.confirmedSnapshot?.strokes[1]).toMatchObject({
+      strokeId: strokeCId,
+      version: 2,
+      lockedAtServerMs: now + 60,
+    });
+    expect(result.record.outbox.map((item) => item.clientOpId)).toEqual([unrelatedOpId]);
+    expect(result.record.localDrafts).toEqual([
+      {
+        clientOpId: createDOpId,
+        draft: draftD,
+        status: "ERROR",
+        errorCode: "STROKE_PERMISSION_DENIED",
+      },
+      {
+        clientOpId: unrelatedOpId,
+        draft: draftE,
+        status: "PENDING",
+        errorCode: null,
+      },
+    ]);
+    expect(await replica.load(roomId, pageKey)).toEqual(result.record);
+  });
+
+  it("validates the replica record once per applyDelta and applyCommitted write", async () => {
+    const uuidFor = (index: number) =>
+      `018f8f8e-4b5c-7d6e-8f90-${index.toString(16).padStart(12, "0")}`;
+    const initialStrokes = Array.from({ length: 100 }, (_, i) => ({
+      ...draft,
+      strokeId: uuidFor(i + 1),
+      authorUserId: actorUserId,
+      lockedAtServerMs: null,
+      version: 1,
+      createdAtServerMs: now,
+      deletedAtServerMs: null,
+    }));
+
+    await replica.applySnapshot(
+      AnnotationSnapshotMessageSchema.parse({
+        type: "annotation.snapshot.v2",
+        protocolVersion: 1,
+        ...context,
+        pageKey,
+        annotationSeq: 1,
+        strokes: initialStrokes,
+      }),
+    );
+
+    const deltaOperations = Array.from({ length: 50 }, (_, i) => {
+      const seq = i + 2;
+      const newStrokeId = uuidFor(101 + i);
+      const newDraft = AnnotationStrokeDraftSchema.parse({ ...draft, strokeId: newStrokeId });
+      return AnnotationCommittedOperationSchema.parse({
+        type: "annotation.committed.v2",
+        protocolVersion: 1,
+        clientOpId: uuidFor(10_000 + i),
+        roomId,
+        pageKey,
+        annotationSeq: seq,
+        actorUserId,
+        operation: { type: "stroke.create", stroke: newDraft },
+        results: [{ strokeId: newStrokeId, accepted: true, code: null, version: 1 }],
+        createdAtServerMs: now + seq,
+      });
+    });
+
+    const delta = AnnotationDeltaMessageSchema.parse({
+      type: "annotation.delta.v2",
+      protocolVersion: 1,
+      ...context,
+      pageKey,
+      fromAnnotationSeq: 1,
+      toAnnotationSeq: 51,
+      operations: deltaOperations,
+    });
+
+    const parseSpy = vi.spyOn(AnnotationReplicaRecordSchema, "parse");
+    try {
+      const deltaResult = await replica.applyDelta(delta);
+      expect(deltaResult.kind).toBe("APPLIED");
+      expect(deltaResult.record.confirmedSnapshot?.annotationSeq).toBe(51);
+      expect(deltaResult.record.confirmedSnapshot?.strokes).toHaveLength(150);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+
+      parseSpy.mockClear();
+      const singleStrokeId = uuidFor(200);
+      const singleDraft = AnnotationStrokeDraftSchema.parse({
+        ...draft,
+        strokeId: singleStrokeId,
+      });
+      const committedResult = await replica.applyCommitted(
+        AnnotationCommittedOperationSchema.parse({
+          type: "annotation.committed.v2",
+          protocolVersion: 1,
+          clientOpId: uuidFor(20_000),
+          roomId,
+          pageKey,
+          annotationSeq: 52,
+          actorUserId,
+          operation: { type: "stroke.create", stroke: singleDraft },
+          results: [{ strokeId: singleStrokeId, accepted: true, code: null, version: 1 }],
+          createdAtServerMs: now + 52,
+        }),
+      );
+      expect(committedResult.kind).toBe("APPLIED");
+      expect(committedResult.record.confirmedSnapshot?.annotationSeq).toBe(52);
+      expect(committedResult.record.confirmedSnapshot?.strokes).toHaveLength(151);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });

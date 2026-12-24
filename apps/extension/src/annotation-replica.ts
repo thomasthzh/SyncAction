@@ -26,10 +26,11 @@ import { DEFAULT_SERVER_PROFILE_ID, ServerProfileIdSchema } from "./server-profi
 import { serverScopedStorageKey } from "./scoped-storage.js";
 
 const SafeNonnegativeIntegerSchema = z.number().int().nonnegative().safe();
+const MAX_CONFIRMED_STROKES = 2_000;
 const LegacyAnnotationConfirmedSnapshotSchema = z
   .object({
     annotationSeq: SafeNonnegativeIntegerSchema,
-    strokes: z.array(AnnotationStrokeSchema).max(2_000),
+    strokes: z.array(AnnotationStrokeSchema).max(MAX_CONFIRMED_STROKES),
   })
   .strict();
 
@@ -41,7 +42,7 @@ export interface AnnotationReplicaStorageArea {
 export const AnnotationConfirmedSnapshotSchema = z
   .object({
     annotationSeq: SafeNonnegativeIntegerSchema,
-    strokes: z.array(AnnotationStrokeV2Schema).max(2_000),
+    strokes: z.array(AnnotationStrokeV2Schema).max(MAX_CONFIRMED_STROKES),
   })
   .strict()
   .superRefine((snapshot, context) => {
@@ -581,10 +582,42 @@ export class AnnotationReplica {
         );
         return { kind: "SNAPSHOT_REQUIRED", record: recovering };
       }
-      let next = current;
-      for (const operation of delta.operations) {
-        next = this.#applyCommittedToRecord(next, operation);
+      if (delta.operations.length === 0) {
+        return {
+          kind: "APPLIED",
+          record: await this.#write(storageKey, current),
+        };
       }
+      const snapshot = current.confirmedSnapshot!;
+      const strokes = new Map(snapshot.strokes.map((stroke) => [stroke.strokeId, stroke]));
+      let annotationSeq = snapshot.annotationSeq;
+      let outbox = current.outbox;
+      let localDrafts = current.localDrafts;
+      for (const operation of delta.operations) {
+        applyCommittedOperationToMap(strokes, operation);
+        if (strokes.size > MAX_CONFIRMED_STROKES) {
+          AnnotationConfirmedSnapshotSchema.parse({
+            annotationSeq: operation.annotationSeq,
+            strokes: [...strokes.values()],
+          });
+        }
+        ({ outbox, localDrafts } = reconcileConfirmedOperationState(
+          outbox,
+          localDrafts,
+          operation,
+        ));
+        annotationSeq = operation.annotationSeq;
+      }
+      const next: AnnotationReplicaRecord = {
+        ...current,
+        mode: "SYNCED",
+        confirmedSnapshot: {
+          annotationSeq,
+          strokes: [...strokes.values()],
+        },
+        outbox,
+        localDrafts,
+      };
       return {
         kind: "APPLIED",
         record: await this.#write(storageKey, next),
@@ -780,48 +813,32 @@ export class AnnotationReplica {
   ): AnnotationReplicaRecord {
     const snapshot = record.confirmedSnapshot!;
     const strokes = applyCommittedOperation(snapshot.strokes, committed);
-    const reconciled = this.#reconcileConfirmedOperation(
-      {
-        ...record,
-        confirmedSnapshot: {
-          annotationSeq: committed.annotationSeq,
-          strokes,
-        },
-        mode: "SYNCED",
-      },
+    const { outbox, localDrafts } = reconcileConfirmedOperationState(
+      record.outbox,
+      record.localDrafts,
       committed,
     );
-    return this.#parseRecord(reconciled);
+    return {
+      ...record,
+      mode: "SYNCED",
+      confirmedSnapshot: {
+        annotationSeq: committed.annotationSeq,
+        strokes,
+      },
+      outbox,
+      localDrafts,
+    };
   }
 
   #reconcileConfirmedOperation(
     record: AnnotationReplicaRecord,
     committed: AnnotationCommittedOperationV2,
   ): AnnotationReplicaRecord {
-    const outbox = record.outbox.filter((item) => item.clientOpId !== committed.clientOpId);
-    const acceptedStrokeIds = new Set(
-      committed.results.filter((result) => result.accepted).map((result) => result.strokeId),
+    const { outbox, localDrafts } = reconcileConfirmedOperationState(
+      record.outbox,
+      record.localDrafts,
+      committed,
     );
-    const localDrafts: AnnotationLocalDraft[] = [];
-    for (const local of record.localDrafts) {
-      if (local.clientOpId !== committed.clientOpId) {
-        localDrafts.push(local);
-        continue;
-      }
-      if (acceptedStrokeIds.has(local.draft.strokeId)) {
-        continue;
-      }
-      const result = committed.results.find(
-        (candidate) => candidate.strokeId === local.draft.strokeId,
-      );
-      const errorCode: AnnotationLocalDraft["errorCode"] =
-        result?.accepted === false ? result.code : "ANNOTATION_OPERATION_REJECTED";
-      localDrafts.push({
-        ...local,
-        status: "ERROR",
-        errorCode,
-      });
-    }
     return this.#parseRecord({
       ...record,
       outbox,
@@ -1102,11 +1119,45 @@ function sameAuthoritativeStrokes(
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-function applyCommittedOperation(
-  strokesInput: readonly AnnotationStrokeV2[],
+function reconcileConfirmedOperationState(
+  outboxInput: readonly AnnotationOutboxItem[],
+  localDraftsInput: readonly AnnotationLocalDraft[],
   committed: AnnotationCommittedOperationV2,
-): AnnotationStrokeV2[] {
-  const strokes = new Map(strokesInput.map((stroke) => [stroke.strokeId, structuredClone(stroke)]));
+): {
+  outbox: AnnotationOutboxItem[];
+  localDrafts: AnnotationLocalDraft[];
+} {
+  const outbox = outboxInput.filter((item) => item.clientOpId !== committed.clientOpId);
+  const acceptedStrokeIds = new Set(
+    committed.results.filter((result) => result.accepted).map((result) => result.strokeId),
+  );
+  const localDrafts: AnnotationLocalDraft[] = [];
+  for (const local of localDraftsInput) {
+    if (local.clientOpId !== committed.clientOpId) {
+      localDrafts.push(local);
+      continue;
+    }
+    if (acceptedStrokeIds.has(local.draft.strokeId)) {
+      continue;
+    }
+    const result = committed.results.find(
+      (candidate) => candidate.strokeId === local.draft.strokeId,
+    );
+    const errorCode: AnnotationLocalDraft["errorCode"] =
+      result?.accepted === false ? result.code : "ANNOTATION_OPERATION_REJECTED";
+    localDrafts.push({
+      ...local,
+      status: "ERROR",
+      errorCode,
+    });
+  }
+  return { outbox, localDrafts };
+}
+
+function applyCommittedOperationToMap(
+  strokes: Map<string, AnnotationStrokeV2>,
+  committed: AnnotationCommittedOperationV2,
+): void {
   const acceptedVersions = new Map(
     committed.results
       .filter((result) => result.accepted)
@@ -1126,18 +1177,18 @@ function applyCommittedOperation(
       });
       strokes.set(stroke.strokeId, stroke);
     }
-    return [...strokes.values()];
+    return;
   }
   for (const target of committed.operation.items) {
     const version = acceptedVersions.get(target.strokeId);
     if (version === undefined) {
       continue;
     }
-    const stroke = strokes.get(target.strokeId);
     if (committed.operation.type === "stroke.delete") {
       strokes.delete(target.strokeId);
       continue;
     }
+    const stroke = strokes.get(target.strokeId);
     if (stroke === undefined) {
       continue;
     }
@@ -1151,5 +1202,13 @@ function applyCommittedOperation(
       }),
     );
   }
+}
+
+function applyCommittedOperation(
+  strokesInput: readonly AnnotationStrokeV2[],
+  committed: AnnotationCommittedOperationV2,
+): AnnotationStrokeV2[] {
+  const strokes = new Map(strokesInput.map((stroke) => [stroke.strokeId, stroke]));
+  applyCommittedOperationToMap(strokes, committed);
   return [...strokes.values()];
 }
