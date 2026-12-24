@@ -1,6 +1,7 @@
 export * from "./account-service.js";
 export * from "./account-activation-service.js";
 export * from "./admin-service.js";
+export * from "./device-session-validation.js";
 export * from "./errors.js";
 export * from "./passwords.js";
 export * from "./policy.js";

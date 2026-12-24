@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { createDatabase, Database, User } from "@syncaction/database";
-import type { Transaction } from "kysely";
+import { sql, type Transaction } from "kysely";
 import type { AccessTokenCodec } from "./tokens.js";
 import { IdentityError } from "./errors.js";
 import { hashPassword, verifyPassword } from "./passwords.js";
 import { parseDeviceId, parseDisplayName, parsePassword, parseUsername } from "./policy.js";
+import type { IdentityRevocationEvent, IdentityRevocationEventSink } from "./revocation-events.js";
 import { createOpaqueToken, hashOpaqueToken } from "./tokens.js";
 
 type IdentityDatabase = ReturnType<typeof createDatabase>;
@@ -12,6 +13,7 @@ type IdentityDatabase = ReturnType<typeof createDatabase>;
 export interface AccountServiceOptions {
   db: IdentityDatabase;
   accessTokens: AccessTokenCodec;
+  revocationEvents?: IdentityRevocationEventSink;
   now?: () => Date;
 }
 
@@ -113,12 +115,14 @@ function accountStatusError(
 export class AccountService {
   readonly #db: IdentityDatabase;
   readonly #accessTokens: AccessTokenCodec;
+  readonly #revocationEvents: IdentityRevocationEventSink | undefined;
   readonly #now: () => Date;
   readonly #dummyPasswordHash: Promise<string>;
 
   public constructor(options: AccountServiceOptions) {
     this.#db = options.db;
     this.#accessTokens = options.accessTokens;
+    this.#revocationEvents = options.revocationEvents;
     this.#now = options.now ?? (() => new Date());
     this.#dummyPasswordHash = hashPassword(randomUUID());
   }
@@ -321,10 +325,10 @@ export class AccountService {
     const passwordHash = await hashPassword(newPassword);
     const changedAt = this.#now();
 
-    await this.#db.transaction().execute(async (transaction) => {
+    const revocationEvent = await this.#db.transaction().execute(async (transaction) => {
       const user = await transaction
         .selectFrom("users")
-        .select(["id", "status", "passwordResetRequired"])
+        .select(["id", "status", "passwordResetRequired", "authorizationVersion"])
         .where("id", "=", input.userId)
         .forUpdate()
         .executeTakeFirst();
@@ -352,18 +356,41 @@ export class AccountService {
         throw new IdentityError("SESSION_INVALID");
       }
 
-      await transaction
+      const updatedUser = await transaction
         .updateTable("users")
-        .set({ passwordHash, passwordResetRequired: false, updatedAt: changedAt })
+        .set({
+          passwordHash,
+          passwordResetRequired: false,
+          ...(this.#revocationEvents === undefined
+            ? {}
+            : { authorizationVersion: sql<number>`authorization_version + 1` }),
+          updatedAt: changedAt,
+        })
         .where("id", "=", user.id)
-        .execute();
-      await transaction
+        .returning(["authorizationVersion"])
+        .executeTakeFirstOrThrow();
+      const revokedSessions = await transaction
         .updateTable("deviceSessions")
         .set({ revokedAt: changedAt, updatedAt: changedAt })
         .where("userId", "=", user.id)
         .where("tokenFamilyId", "!=", session.tokenFamilyId)
         .where("revokedAt", "is", null)
+        .returning(["tokenFamilyId"])
         .execute();
+      const distinctFamilies = [...new Set(revokedSessions.map((row) => row.tokenFamilyId))];
+      let event: IdentityRevocationEvent | null = null;
+      if (distinctFamilies.length > 0 && this.#revocationEvents !== undefined) {
+        event = {
+          eventId: randomUUID(),
+          type: "USER_SESSIONS_REVOKED",
+          userId: user.id,
+          authorizationVersion: updatedUser.authorizationVersion,
+          occurredAt: changedAt.toISOString(),
+          ...(distinctFamilies.length === 1 ? { tokenFamilyId: distinctFamilies[0] } : {}),
+          tokenFamilyIds: distinctFamilies,
+        };
+        await this.#revocationEvents.publishInTransaction?.(transaction, event);
+      }
       await transaction
         .insertInto("auditEvents")
         .values({
@@ -376,7 +403,11 @@ export class AccountService {
           createdAt: changedAt,
         })
         .execute();
+      return event;
     });
+    if (revocationEvent !== null && this.#revocationEvents !== undefined) {
+      await this.#revocationEvents.publish(revocationEvent);
+    }
   }
 
   public async changePassword(input: ChangePasswordInput): Promise<void> {
@@ -384,10 +415,10 @@ export class AccountService {
     const newPassword = parsePassword(input.newPassword);
     const changedAt = this.#now();
 
-    await this.#db.transaction().execute(async (transaction) => {
+    const revocationEvent = await this.#db.transaction().execute(async (transaction) => {
       const user = await transaction
         .selectFrom("users")
-        .select(["id", "passwordHash", "status"])
+        .select(["id", "passwordHash", "status", "authorizationVersion"])
         .where("id", "=", input.userId)
         .forUpdate()
         .executeTakeFirst();
@@ -416,18 +447,41 @@ export class AccountService {
       }
       const passwordHash = await hashPassword(newPassword);
 
-      await transaction
+      const updatedUser = await transaction
         .updateTable("users")
-        .set({ passwordHash, passwordResetRequired: false, updatedAt: changedAt })
+        .set({
+          passwordHash,
+          passwordResetRequired: false,
+          ...(this.#revocationEvents === undefined
+            ? {}
+            : { authorizationVersion: sql<number>`authorization_version + 1` }),
+          updatedAt: changedAt,
+        })
         .where("id", "=", user.id)
-        .execute();
-      await transaction
+        .returning(["authorizationVersion"])
+        .executeTakeFirstOrThrow();
+      const revokedSessions = await transaction
         .updateTable("deviceSessions")
         .set({ revokedAt: changedAt, updatedAt: changedAt })
         .where("userId", "=", user.id)
         .where("tokenFamilyId", "!=", session.tokenFamilyId)
         .where("revokedAt", "is", null)
+        .returning(["tokenFamilyId"])
         .execute();
+      const distinctFamilies = [...new Set(revokedSessions.map((row) => row.tokenFamilyId))];
+      let event: IdentityRevocationEvent | null = null;
+      if (distinctFamilies.length > 0 && this.#revocationEvents !== undefined) {
+        event = {
+          eventId: randomUUID(),
+          type: "USER_SESSIONS_REVOKED",
+          userId: user.id,
+          authorizationVersion: updatedUser.authorizationVersion,
+          occurredAt: changedAt.toISOString(),
+          ...(distinctFamilies.length === 1 ? { tokenFamilyId: distinctFamilies[0] } : {}),
+          tokenFamilyIds: distinctFamilies,
+        };
+        await this.#revocationEvents.publishInTransaction?.(transaction, event);
+      }
       await transaction
         .insertInto("auditEvents")
         .values({
@@ -440,7 +494,11 @@ export class AccountService {
           createdAt: changedAt,
         })
         .execute();
+      return event;
     });
+    if (revocationEvent !== null && this.#revocationEvents !== undefined) {
+      await this.#revocationEvents.publish(revocationEvent);
+    }
   }
 
   public async refresh(input: RefreshInput): Promise<AccountSession> {
@@ -581,15 +639,15 @@ export class AccountService {
     }
     const revokedAt = this.#now();
     const refreshTokenHash = hashOpaqueToken(input.refreshToken);
-    await this.#db.transaction().execute(async (transaction) => {
+    const revocationEvent = await this.#db.transaction().execute(async (transaction) => {
       const session = await transaction
         .selectFrom("deviceSessions")
-        .select(["tokenFamilyId"])
+        .select(["userId", "deviceId", "tokenFamilyId"])
         .where("refreshTokenHash", "=", refreshTokenHash)
         .forUpdate()
         .executeTakeFirst();
       if (session === undefined) {
-        return;
+        return null;
       }
       await transaction
         .updateTable("deviceSessions")
@@ -597,7 +655,37 @@ export class AccountService {
         .where("tokenFamilyId", "=", session.tokenFamilyId)
         .where("revokedAt", "is", null)
         .execute();
+      if (this.#revocationEvents === undefined) {
+        return null;
+      }
+      const updatedUser = await transaction
+        .updateTable("users")
+        .set({
+          authorizationVersion: sql<number>`authorization_version + 1`,
+          updatedAt: revokedAt,
+        })
+        .where("id", "=", session.userId)
+        .returning(["authorizationVersion"])
+        .executeTakeFirst();
+      if (updatedUser === undefined) {
+        return null;
+      }
+      const event: IdentityRevocationEvent = {
+        eventId: randomUUID(),
+        type: "USER_SESSIONS_REVOKED",
+        userId: session.userId,
+        deviceId: session.deviceId,
+        tokenFamilyId: session.tokenFamilyId,
+        tokenFamilyIds: [session.tokenFamilyId],
+        authorizationVersion: updatedUser.authorizationVersion,
+        occurredAt: revokedAt.toISOString(),
+      };
+      await this.#revocationEvents.publishInTransaction?.(transaction, event);
+      return event;
     });
+    if (revocationEvent !== null && this.#revocationEvents !== undefined) {
+      await this.#revocationEvents.publish(revocationEvent);
+    }
   }
 
   public async authenticateAccessToken(token: string): Promise<AuthenticatedPrincipal> {
@@ -658,7 +746,7 @@ export class AccountService {
     const passwordHash = await hashPassword(password);
     const resetAt = this.#now();
     const tokenHash = hashOpaqueToken(input.resetToken);
-    await this.#db.transaction().execute(async (transaction) => {
+    const revocationEvent = await this.#db.transaction().execute(async (transaction) => {
       const grant = await transaction
         .selectFrom("passwordResetGrants")
         .selectAll()
@@ -672,21 +760,23 @@ export class AccountService {
       ) {
         throw new IdentityError("RESET_GRANT_INVALID");
       }
-      await transaction
+      const updatedUser = await transaction
         .updateTable("users")
         .set({
           passwordHash,
           passwordResetRequired: false,
+          authorizationVersion: sql<number>`authorization_version + 1`,
           updatedAt: resetAt,
         })
         .where("id", "=", grant.userId)
-        .execute();
+        .returning(["authorizationVersion"])
+        .executeTakeFirstOrThrow();
       await transaction
         .updateTable("passwordResetGrants")
         .set({ usedAt: resetAt })
         .where("id", "=", grant.id)
         .execute();
-      await transaction
+      const revokedSessions = await transaction
         .updateTable("deviceSessions")
         .set({
           revokedAt: resetAt,
@@ -694,7 +784,22 @@ export class AccountService {
         })
         .where("userId", "=", grant.userId)
         .where("revokedAt", "is", null)
+        .returning(["tokenFamilyId"])
         .execute();
+      const distinctFamilies = [...new Set(revokedSessions.map((row) => row.tokenFamilyId))];
+      let event: IdentityRevocationEvent | null = null;
+      if (this.#revocationEvents !== undefined) {
+        event = {
+          eventId: randomUUID(),
+          type: "USER_SESSIONS_REVOKED",
+          userId: grant.userId,
+          authorizationVersion: updatedUser.authorizationVersion,
+          occurredAt: resetAt.toISOString(),
+          ...(distinctFamilies.length === 1 ? { tokenFamilyId: distinctFamilies[0] } : {}),
+          ...(distinctFamilies.length > 0 ? { tokenFamilyIds: distinctFamilies } : {}),
+        };
+        await this.#revocationEvents.publishInTransaction?.(transaction, event);
+      }
       await transaction
         .insertInto("auditEvents")
         .values({
@@ -707,6 +812,10 @@ export class AccountService {
           createdAt: resetAt,
         })
         .execute();
+      return event;
     });
+    if (revocationEvent !== null && this.#revocationEvents !== undefined) {
+      await this.#revocationEvents.publish(revocationEvent);
+    }
   }
 }

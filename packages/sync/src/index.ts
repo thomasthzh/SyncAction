@@ -9,5 +9,6 @@ export * from "./presence-service.js";
 export * from "./pointer-frame-service.js";
 export * from "./pointer-service.js";
 export * from "./room-sequencer.js";
+export * from "./session-validation.js";
 export * from "./state-codec.js";
 export * from "./stroke-preview-service.js";

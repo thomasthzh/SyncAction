@@ -161,6 +161,7 @@ interface SyncSocketData {
   roomGeneration?: number;
   roomTransitioning?: boolean;
   disconnectCleanedUp?: boolean;
+  sessionExpiresAtMs?: number;
 }
 
 type SyncSocket = Socket<
@@ -188,6 +189,16 @@ export interface AttachSyncSocketOptions {
   pointerSweepIntervalMs?: number;
   maxRoomQueueSize?: number;
   roomTaskTimeoutMs?: number;
+  sessionSweepIntervalMs?: number;
+  sessionCheckTimeoutMs?: number;
+  sessionCheckMaxRetries?: number;
+  sessionCheckRetryDelayMs?: number;
+  sessionCheckConcurrency?: number;
+  checkSessionActive?: (principal: {
+    userId: string;
+    deviceId: string;
+    sessionId: string;
+  }) => Promise<{ active: boolean; expiresAt?: Date }>;
 }
 
 export interface DisconnectSocketsFilter {
@@ -203,6 +214,7 @@ export interface AttachedSyncSocket {
   closeMediaRoom(roomId: unknown): Promise<void>;
   evictRoomSockets(roomId: string, userId?: string): Promise<void>;
   disconnectSockets(filter: DisconnectSocketsFilter): void;
+  sweepExpiredSessions(): Promise<void>;
 }
 
 interface ErrorContext {
@@ -417,6 +429,11 @@ export function attachSyncSocket(
   const pointerSweepIntervalMs = options.pointerSweepIntervalMs ?? 1_000;
   const maxRoomQueueSize = options.maxRoomQueueSize ?? DEFAULT_MAX_ROOM_QUEUE_SIZE;
   const roomTaskTimeoutMs = options.roomTaskTimeoutMs ?? DEFAULT_ROOM_TASK_TIMEOUT_MS;
+  const sessionSweepIntervalMs = options.sessionSweepIntervalMs ?? 30_000;
+  const sessionCheckTimeoutMs = options.sessionCheckTimeoutMs ?? 3_000;
+  const sessionCheckMaxRetries = options.sessionCheckMaxRetries ?? 1;
+  const sessionCheckRetryDelayMs = options.sessionCheckRetryDelayMs ?? 100;
+  const sessionCheckConcurrency = options.sessionCheckConcurrency ?? 8;
   if (
     options.revocationEvents === undefined ||
     options.revocationEvents === null ||
@@ -438,7 +455,17 @@ export function attachSyncSocket(
     !Number.isSafeInteger(maxRoomQueueSize) ||
     maxRoomQueueSize < 1 ||
     !Number.isSafeInteger(roomTaskTimeoutMs) ||
-    roomTaskTimeoutMs < 50
+    roomTaskTimeoutMs < 50 ||
+    !Number.isSafeInteger(sessionSweepIntervalMs) ||
+    sessionSweepIntervalMs < 50 ||
+    !Number.isSafeInteger(sessionCheckTimeoutMs) ||
+    sessionCheckTimeoutMs < 20 ||
+    !Number.isSafeInteger(sessionCheckMaxRetries) ||
+    sessionCheckMaxRetries < 0 ||
+    !Number.isSafeInteger(sessionCheckRetryDelayMs) ||
+    sessionCheckRetryDelayMs < 0 ||
+    !Number.isSafeInteger(sessionCheckConcurrency) ||
+    sessionCheckConcurrency < 1
   ) {
     throw new SyncError("INVALID_SYNC_MESSAGE");
   }
@@ -1151,6 +1178,148 @@ export function attachSyncSocket(
     }
   }, pointerSweepIntervalMs);
   pointerSweepTimer.unref();
+
+  const evaluateSessionActive = async (principal: {
+    userId: string;
+    deviceId: string;
+    sessionId: string;
+  }): Promise<{ active: boolean; expiresAtMs?: number }> => {
+    if (options.checkSessionActive === undefined) {
+      return { active: false };
+    }
+    let lastCause: unknown;
+    for (let attempt = 0; attempt <= sessionCheckMaxRetries; attempt += 1) {
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          options.checkSessionActive(principal),
+          new Promise<never>((_resolve, reject) => {
+            timeoutHandle = setTimeout(() => {
+              reject(new Error(`Session active check timed out after ${sessionCheckTimeoutMs}ms`));
+            }, sessionCheckTimeoutMs);
+            timeoutHandle.unref();
+          }),
+        ]);
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+        }
+        if (!result.active) {
+          return { active: false };
+        }
+        const expiresAtMs = result.expiresAt?.getTime();
+        return {
+          active: true,
+          ...(expiresAtMs !== undefined && Number.isSafeInteger(expiresAtMs)
+            ? { expiresAtMs }
+            : {}),
+        };
+      } catch (cause) {
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+        }
+        lastCause = cause;
+        if (attempt < sessionCheckMaxRetries && sessionCheckRetryDelayMs > 0) {
+          await new Promise<void>((resolve) => {
+            const retryTimer = setTimeout(resolve, sessionCheckRetryDelayMs);
+            retryTimer.unref();
+          });
+        }
+      }
+    }
+    app.log.warn(
+      {
+        cause: lastCause,
+        userId: principal.userId,
+        deviceId: principal.deviceId,
+        sessionId: principal.sessionId,
+      },
+      "Failed to check active session for socket revocation; disconnecting fail-closed",
+    );
+    return { active: false };
+  };
+
+  const revalidateSocketCandidates = async (candidates: SyncSocket[]): Promise<void> => {
+    if (candidates.length === 0) {
+      return;
+    }
+    if (options.checkSessionActive === undefined) {
+      for (const socket of candidates) {
+        forceDisconnectSocket(socket);
+      }
+      return;
+    }
+    const groups = new Map<
+      string,
+      {
+        principal: { userId: string; deviceId: string; sessionId: string };
+        sockets: SyncSocket[];
+      }
+    >();
+    for (const socket of candidates) {
+      const principal = socket.data.principal;
+      const key = `${principal.userId}:${principal.deviceId}:${principal.sessionId}`;
+      const existing = groups.get(key);
+      if (existing === undefined) {
+        groups.set(key, {
+          principal: {
+            userId: principal.userId,
+            deviceId: principal.deviceId,
+            sessionId: principal.sessionId,
+          },
+          sockets: [socket],
+        });
+      } else {
+        existing.sockets.push(socket);
+      }
+    }
+    const entries = [...groups.values()];
+    let cursor = 0;
+    const workerCount = Math.min(sessionCheckConcurrency, entries.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < entries.length) {
+          const current = entries[cursor];
+          cursor += 1;
+          if (current === undefined) {
+            return;
+          }
+          const outcome = await evaluateSessionActive(current.principal);
+          for (const socket of current.sockets) {
+            if (!outcome.active) {
+              forceDisconnectSocket(socket);
+            } else if (outcome.expiresAtMs !== undefined) {
+              socket.data.sessionExpiresAtMs = outcome.expiresAtMs;
+            }
+          }
+        }
+      }),
+    );
+  };
+
+  let activeSessionSweep: Promise<void> | undefined;
+  const sweepExpiredSessions = async (): Promise<void> => {
+    if (options.checkSessionActive === undefined) {
+      return;
+    }
+    if (activeSessionSweep !== undefined) {
+      return activeSessionSweep;
+    }
+    const candidates = [...io.sockets.sockets.values()].filter((socket) => socket.connected);
+    if (candidates.length === 0) {
+      return;
+    }
+    const sweep = revalidateSocketCandidates(candidates).finally(() => {
+      if (activeSessionSweep === sweep) {
+        activeSessionSweep = undefined;
+      }
+    });
+    activeSessionSweep = sweep;
+    return sweep;
+  };
+  const sessionSweepTimer = setInterval(() => {
+    void sweepExpiredSessions();
+  }, sessionSweepIntervalMs);
+  sessionSweepTimer.unref();
 
   io.use(async (socket, next) => {
     try {
@@ -1996,6 +2165,7 @@ export function attachSyncSocket(
   app.addHook("onClose", async () => {
     clearInterval(sweepTimer);
     clearInterval(pointerSweepTimer);
+    clearInterval(sessionSweepTimer);
     if (pointerFrameFlush !== undefined) {
       clearImmediate(pointerFrameFlush);
       pointerFrameFlush = undefined;
@@ -2016,6 +2186,7 @@ export function attachSyncSocket(
     await publicPresenceFlushTail;
     await publicPlaybackFlushTail;
     await inactiveRoomSweep;
+    await activeSessionSweep;
     await Promise.resolve();
     await publicPlaybackFlushTail;
     pendingPublicPlaybackRooms.clear();
@@ -2027,5 +2198,5 @@ export function attachSyncSocket(
     await io.close();
   });
 
-  return { closeMediaRoom, evictRoomSockets, disconnectSockets };
+  return { closeMediaRoom, evictRoomSockets, disconnectSockets, sweepExpiredSessions };
 }

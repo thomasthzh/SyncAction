@@ -2,6 +2,7 @@ import { createDatabase, migrateToLatest } from "@syncaction/database";
 import {
   AccountService,
   createAccessTokenCodec,
+  PostgresIdentityRevocationPublisher,
   PostgresIdentityRevocationRelay,
 } from "@syncaction/identity";
 import { NotificationService, RoomProductEventBus, RoomService } from "@syncaction/rooms";
@@ -22,6 +23,7 @@ try {
       audience: config.accessTokenAudience,
       secret: config.accessTokenSecret,
     }),
+    revocationEvents: new PostgresIdentityRevocationPublisher(),
   });
   const productEvents = new RoomProductEventBus();
   revocationEvents = new PostgresIdentityRevocationRelay({

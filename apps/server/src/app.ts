@@ -16,10 +16,12 @@ import {
   AnnotationService,
   DanmakuService,
   DocumentAuthorizationService,
+  requireActiveDeviceSession,
   RoomMediaGroupService,
   RoomPointerService,
   RoomPresenceService,
   StrokePreviewService,
+  SyncError,
   type RoomSequencer,
 } from "@syncaction/sync";
 import Fastify, { type FastifyInstance } from "fastify";
@@ -53,6 +55,16 @@ export interface BuildPublicAppOptions {
   authRateLimitMax?: number;
   operationRateLimitMax?: number;
   presenceSweepIntervalMs?: number;
+  sessionSweepIntervalMs?: number;
+  sessionCheckTimeoutMs?: number;
+  sessionCheckMaxRetries?: number;
+  sessionCheckRetryDelayMs?: number;
+  sessionCheckConcurrency?: number;
+  checkSessionActive?: (principal: {
+    userId: string;
+    deviceId: string;
+    sessionId: string;
+  }) => Promise<{ active: boolean; expiresAt?: Date }>;
   logger?: boolean;
   readinessCheck?: () => Promise<void>;
   now?: () => Date;
@@ -157,12 +169,44 @@ export async function buildPublicApp(options: BuildPublicAppOptions): Promise<Fa
         .where("visibility", "=", "PUBLIC")
         .where("deletedAt", "is", null)
         .executeTakeFirst()) !== undefined,
+    checkSessionActive:
+      options.checkSessionActive ??
+      (async (principal) => {
+        try {
+          const activeSession = await requireActiveDeviceSession(
+            options.db,
+            principal,
+            (options.now ?? (() => new Date()))(),
+          );
+          return { active: true, expiresAt: activeSession.expiresAt };
+        } catch (cause) {
+          if (cause instanceof SyncError && cause.code === "SYNC_AUTH_REQUIRED") {
+            return { active: false };
+          }
+          throw cause;
+        }
+      }),
     ...(options.operationRateLimitMax === undefined
       ? {}
       : { operationRateLimitMax: options.operationRateLimitMax }),
     ...(options.presenceSweepIntervalMs === undefined
       ? {}
       : { presenceSweepIntervalMs: options.presenceSweepIntervalMs }),
+    ...(options.sessionSweepIntervalMs === undefined
+      ? {}
+      : { sessionSweepIntervalMs: options.sessionSweepIntervalMs }),
+    ...(options.sessionCheckTimeoutMs === undefined
+      ? {}
+      : { sessionCheckTimeoutMs: options.sessionCheckTimeoutMs }),
+    ...(options.sessionCheckMaxRetries === undefined
+      ? {}
+      : { sessionCheckMaxRetries: options.sessionCheckMaxRetries }),
+    ...(options.sessionCheckRetryDelayMs === undefined
+      ? {}
+      : { sessionCheckRetryDelayMs: options.sessionCheckRetryDelayMs }),
+    ...(options.sessionCheckConcurrency === undefined
+      ? {}
+      : { sessionCheckConcurrency: options.sessionCheckConcurrency }),
   });
   registerPublicRoomRoutes(app, {
     accounts: options.accounts,

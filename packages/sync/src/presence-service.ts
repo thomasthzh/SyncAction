@@ -22,6 +22,7 @@ import {
   type PresenceUpdateV2,
 } from "@syncaction/protocol";
 import { SyncError } from "./errors.js";
+import { requireActiveDeviceSession } from "./session-validation.js";
 
 type PresenceDatabase = ReturnType<typeof createDatabase>;
 
@@ -108,51 +109,7 @@ export class RoomPresenceService {
       throw new SyncError("RECOVERY_REQUIRED");
     }
 
-    const session = await this.#db
-      .selectFrom("deviceSessions")
-      .innerJoin("users", "users.id", "deviceSessions.userId")
-      .select([
-        "users.username",
-        "users.displayName",
-        "users.status",
-        "deviceSessions.tokenFamilyId",
-        "deviceSessions.expiresAt",
-        "deviceSessions.usedAt",
-        "deviceSessions.revokedAt",
-        "deviceSessions.replacedBySessionId",
-      ])
-      .where("deviceSessions.id", "=", principal.sessionId)
-      .where("users.id", "=", principal.userId)
-      .where("deviceSessions.userId", "=", principal.userId)
-      .where("deviceSessions.deviceId", "=", principal.deviceId)
-      .executeTakeFirst();
-    if (session === undefined || session.status !== "ACTIVE") {
-      throw new SyncError("SYNC_AUTH_REQUIRED");
-    }
-    const originalIsActive =
-      session.usedAt === null && session.revokedAt === null && session.expiresAt.getTime() > nowMs;
-    let rotatedSuccessorIsActive = false;
-    if (
-      !originalIsActive &&
-      session.usedAt !== null &&
-      session.revokedAt === null &&
-      session.replacedBySessionId !== null
-    ) {
-      const successor = await this.#db
-        .selectFrom("deviceSessions")
-        .select("id")
-        .where("userId", "=", principal.userId)
-        .where("deviceId", "=", principal.deviceId)
-        .where("tokenFamilyId", "=", session.tokenFamilyId)
-        .where("usedAt", "is", null)
-        .where("revokedAt", "is", null)
-        .where("expiresAt", ">", now)
-        .executeTakeFirst();
-      rotatedSuccessorIsActive = successor !== undefined;
-    }
-    if (!originalIsActive && !rotatedSuccessorIsActive) {
-      throw new SyncError("SYNC_AUTH_REQUIRED");
-    }
+    const session = await requireActiveDeviceSession(this.#db, principal, now);
 
     const membership = await this.#db
       .selectFrom("roomMemberships")

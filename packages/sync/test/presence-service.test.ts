@@ -25,19 +25,41 @@ function createFakeDb(usersById: Map<string, FakeUser>) {
           return builder;
         },
         where(column: string, _op: string, value: unknown) {
-          if (column === "users.id" || column === "deviceSessions.userId") {
-            queriedUserId = String(value);
+          if (
+            column === "id" ||
+            column === "userId" ||
+            column === "users.id" ||
+            column === "deviceSessions.userId"
+          ) {
+            if (
+              queriedUserId === undefined ||
+              (column.endsWith("id") && table === "users") ||
+              column.toLowerCase().includes("userid")
+            ) {
+              queriedUserId = String(value);
+            }
           }
           return builder;
         },
         async executeTakeFirst() {
+          if (table === "users") {
+            const user = queriedUserId !== undefined ? usersById.get(queriedUserId) : undefined;
+            return {
+              id: queriedUserId ?? makeUuid("1000", 1),
+              username: user?.username ?? `user-${queriedUserId?.slice(-4) ?? "unknown"}`,
+              displayName: user?.displayName ?? "User",
+              status: "ACTIVE",
+            };
+          }
           if (table === "deviceSessions") {
             const user = queriedUserId !== undefined ? usersById.get(queriedUserId) : undefined;
             return {
+              id: makeUuid("8000", 1),
               username: user?.username ?? `user-${queriedUserId?.slice(-4) ?? "unknown"}`,
               displayName: user?.displayName ?? "User",
               status: "ACTIVE",
               tokenFamilyId,
+              generation: 0,
               expiresAt: new Date("2027-01-01T00:00:00.000Z"),
               usedAt: null,
               revokedAt: null,
