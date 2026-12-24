@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#050506" />
+    <meta
+      name="description"
+      content="SyncAction，天涯共此时。和朋友一起看、一起浏览，在授权的网页上用光标与画笔交流。开源 Chrome / Edge 桌面扩展。"
+    />
+    <meta property="og:title" content="SyncAction · 天涯共此时" />
+    <meta
+      property="og:description"
+      content="把相隔，留在屏幕之外。一起看，一起发现，一起把想法标出来。"
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://thomasthzh.github.io/SyncAction/" />
+    <meta property="og:image" content="https://thomasthzh.github.io/SyncAction/assets/social-cover.png" />
+    <meta property="og:locale" content="zh_CN" />
+    <link rel="canonical" href="https://thomasthzh.github.io/SyncAction/" />
+    <link rel="icon" type="image/svg+xml" href="./assets/syncaction-symbol-small-v4.svg" />
+    <link rel="stylesheet" href="./hero.css?v=cinema-6"
+    />
+    <link rel="stylesheet" href="./playground.css?v=20261225" />
+    <script src="./hero.js?v=cinema-6" defer></script>
+    <script src="./app.js?v=cinema-6" defer></script>
+    <script src="./playground.js?v=20261225" defer></script>
+    <title>SyncAction · 天涯共此时</title>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">跳到主要内容</a>
+    <header class="site-header">
+      <a class="brand" href="#" aria-label="SyncAction 首页"
+        ><img src="./assets/syncaction-symbol-light-v4.svg" width="26" height="26" alt="" /><span
+          >SyncAction</span
+        ></a
+      >
+      <nav aria-label="主要导航">
+        <a href="#experience">看影片</a
+        ><a href="https://github.com/thomasthzh/SyncAction"
+          >GitHub <span aria-hidden="true">↗</span></a
+        >
+      </nav>
+      <a class="button button-small" href="#download">开始一起 <span aria-hidden="true">↗</span></a>
+    </header>
+    <main id="main">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <h1 id="hero-title">天涯共此时</h1>
+          <p>把相隔，留在屏幕之外。</p>
+        </div>
+        <figure class="film-feature" id="experience" aria-label="SyncAction 产品宣传片">
+          <div class="film-screen">
+            <video
+              id="product-film"
+              controls
+              playsinline
+              muted
+              loop
+              preload="none"
+              width="1440"
+              height="810"
+              poster="./assets/syncaction-film-v6-poster.webp"
+              data-src="./assets/syncaction-film-v6-30s.mp4"
+              aria-label="SyncAction 30 秒产品宣传片：天涯共此时"
+              aria-describedby="film-description"
+            >
+              <track
+                kind="captions"
+                srclang="zh-CN"
+                label="中文动作说明"
+                data-src="./assets/syncaction-film-v6.zh-CN.vtt"
+              />
+              <p>
+                浏览器无法播放影片。<a href="./assets/syncaction-film-v6-30s.mp4">下载 MP4 宣传片</a
+                >。
+              </p>
+            </video>
+          </div>
+          <figcaption class="film-caption content-width">
+            <span class="film-caption-title"
+              >从一个光标，到我们的此刻。<small>30 秒产品演绎</small></span
+            >
+            <div class="film-actions" id="film-actions" hidden>
+              <button type="button" id="film-toggle" aria-label="播放宣传片">
+                <span data-play-icon aria-hidden="true">▷</span><span data-play-label>播放</span>
+              </button>
+              <button type="button" id="film-sound" aria-pressed="false">
+                <span aria-hidden="true">♪</span><span data-sound-label>开启声音</span>
+              </button>
+              <button type="button" id="film-fullscreen">
+                全屏 <span aria-hidden="true">↗</span>
+              </button>
+            </div>
+          </figcaption>
+          <p
+            id="film-play-status"
+            class="film-status content-width"
+            role="status"
+            aria-live="polite"
+          ></p>
+          <noscript
+            ><p class="film-fallback content-width">
+              直接<a href="./assets/syncaction-film-v6-30s.mp4">播放宣传片</a>，或<a
+                href="./assets/syncaction-film-v6.zh-CN.vtt"
+                >阅读中文动作字幕</a
+              >。
+            </p></noscript
+          >
+        </figure>
+        <div class="film-chapters content-width" id="features" aria-label="影片章节">
+          <button
+            type="button"
+            data-film-time="3"
+            data-film-end="7.5"
+            aria-label="播放一起看片段，从第 3 秒开始"
+          >
+            <span class="chapter-index">01</span
+            ><span class="chapter-copy"
+              ><strong>一起看</strong><span>暂停、跳转，跟上同一个瞬间。</span></span
+            ><span class="chapter-arrow" aria-hidden="true">↗</span>
+          </button>
+          <button
+            type="button"
+            data-film-time="7.5"
+            data-film-end="9.6"
+            aria-label="播放一起浏览片段，从第 7.5 秒开始"
+          >
+            <span class="chapter-index">02</span
+            ><span class="chapter-copy"
+              ><strong>一起浏览</strong><span>分享一页，把发现带给彼此。</span></span
+            ><span class="chapter-arrow" aria-hidden="true">↗</span>
+          </button>
+          <button
+            type="button"
+            data-film-time="9.6"
+            data-film-end="16.5"
+            aria-label="播放一起标记片段，从第 9.6 秒开始"
+          >
+            <span class="chapter-index">03</span
+            ><span class="chapter-copy"
+              ><strong>一起标记</strong><span>光标、画笔、弹幕，让想法被看见。</span></span
+            ><span class="chapter-arrow" aria-hidden="true">↗</span>
+          </button>
+        </div>
+        <p id="film-description" class="film-description content-width">
+          各自的设备，同一个房间。影片为功能演绎，非真实录屏；协作需要各自安装扩展、授权兼容网页，并主动加入播放组。
+        </p>
+      </section>
+      
+      <section class="sa-lab" id="playground" aria-labelledby="sa-lab-title">
+        <div class="content-width">
+          <div class="sa-lab-head">
+            <div>
+              <p class="sa-lab-eyebrow">INTERACTIVE SYNC SANDBOX · 01</p>
+              <h2 id="sa-lab-title">两块屏幕，<span>同一个瞬间。</span></h2>
+            </div>
+            <p class="sa-lab-desc">无需安装扩展，直接在左右任意窗口移动光标、切换画笔标出重点、或发送一条弹幕脉冲，体验 SyncAction 的低延迟镜像协作逻辑（纯浏览器本地模拟）。</p>
+          </div>
+          <div class="sa-lab-toolbar">
+            <div class="sa-tool-group" role="group" aria-label="协作工具">
+              <button type="button" class="sa-tool-btn is-active" data-sa-mode="cursor">光标跟随</button>
+              <button type="button" class="sa-tool-btn" data-sa-mode="draw">画笔标注</button>
+              <button type="button" class="sa-tool-btn" id="sa-clear-draw">清空画布</button>
+              <button type="button" class="sa-tool-btn" id="sa-toggle-play">同步暂停 Ⅱ</button>
+            </div>
+            <div class="sa-telemetry">
+              <span><i class="sa-dot-live" aria-hidden="true"></i>ROOM SYNCED</span>
+              <span id="sa-play-state">PLAYING</span>
+              <span>RTT <strong id="sa-rtt">24 ms</strong></span>
+            </div>
+          </div>
+          <div class="sa-dual-grid">
+            <div class="sa-pane">
+              <div class="sa-pane-bar"><strong>设备 A · 领播者 (Chrome)</strong><span>已授权兼容视频页</span></div>
+              <div class="sa-canvas-wrap" id="sa-pane-a">
+                <div class="sa-stage-card">
+                  <span class="sa-sc-kicker">MEDIA GROUP · #ALICE</span>
+                  <span class="sa-sc-title">共同观影 · 帧级同步</span>
+                  <span class="sa-sc-sub">在此移动鼠标或拖动画笔</span>
+                </div>
+                <canvas class="sa-draw-canvas" id="sa-canvas-a"></canvas>
+                <div class="sa-cursor sa-cursor-a" id="sa-cur-a" data-label="你 · Chrome"></div>
+                <div class="sa-danmaku-layer" id="sa-dm-a"></div>
+                <div class="sa-mock-timeline"><span data-sa-time>01:14 / 03:12</span><div class="sa-track"><i data-sa-fill></i></div><span>1.0×</span></div>
+              </div>
+            </div>
+            <div class="sa-pane">
+              <div class="sa-pane-bar"><strong>设备 B · 同行者 (Edge)</strong><span>实时接收光标与标记</span></div>
+              <div class="sa-canvas-wrap" id="sa-pane-b">
+                <div class="sa-stage-card">
+                  <span class="sa-sc-kicker">PEER MIRROR · LIVE</span>
+                  <span class="sa-sc-title">天涯共此时 · 实时同屏</span>
+                  <span class="sa-sc-sub">镜像延迟仅 ~24 ms（演示）</span>
+                </div>
+                <canvas class="sa-draw-canvas" id="sa-canvas-b"></canvas>
+                <div class="sa-cursor sa-cursor-b" id="sa-cur-b" data-label="朋友 · Edge"></div>
+                <div class="sa-danmaku-layer" id="sa-dm-b"></div>
+                <div class="sa-mock-timeline"><span data-sa-time>01:14 / 03:12</span><div class="sa-track"><i data-sa-fill></i></div><span>1.0×</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="sa-danmaku-row">
+            <input id="sa-dm-input" type="text" maxlength="32" placeholder="输入一句弹幕，观察双屏同步飘过…" aria-label="发送模拟弹幕" />
+            <button type="button" class="button button-small" id="sa-dm-send">发送弹幕 ↗</button>
+          </div>
+          <p class="sa-lab-note">纯前端本地演示，不连接任何远端房间，也不读取你的浏览器标签页。公共 API 服务 <code>https://syncaction.thomasthzh.top:58443</code> 独立在线运行。</p>
+        </div>
+      </section>
+
+      <section class="start-section" id="download" aria-labelledby="download-title">
+        <div class="content-width">
+          <div class="download-heading">
+            <h2 id="download-title">下一次，<br /><span>一起。</span></h2>
+            <div class="download-details">
+              <p>
+                SyncAction <span class="version">v0.9.23</span><br /><span
+                  >开源的 Chrome / Edge 桌面扩展。</span
+                >
+              </p>
+              <div class="download-options">
+                <a
+                  class="button"
+                  href="https://github.com/thomasthzh/SyncAction/releases/download/v0.9.23/SyncAction-client-chrome-v0.9.23.zip"
+                  >获取 Chrome 版 <span aria-hidden="true">↓</span></a
+                >
+                <a
+                  class="button button-outline"
+                  href="https://github.com/thomasthzh/SyncAction/releases/download/v0.9.23/SyncAction-client-edge-v0.9.23.zip"
+                  >获取 Edge 版 <span aria-hidden="true">↓</span></a
+                >
+              </div>
+              <a
+                class="subtle-link"
+                href="https://github.com/thomasthzh/SyncAction/releases/tag/v0.9.23"
+                >发行说明 <span aria-hidden="true">↗</span></a
+              >
+            </div>
+          </div>
+          <div class="setup-heading" id="start">
+            <h3>让第一次，也很简单。</h3>
+            <a
+              class="subtle-link"
+              href="https://github.com/thomasthzh/SyncAction/blob/main/docs/client.md"
+              >完整使用指南 <span aria-hidden="true">↗</span></a
+            >
+          </div>
+          <ol class="setup-steps">
+            <li>
+              <span class="step-index">01</span>
+              <div>
+                <h4>装好扩展</h4>
+                <p>
+                  下载 ZIP
+                  并解压。在浏览器扩展管理页开启开发者模式，选择“加载已解压的扩展程序”，打开
+                  SyncAction 侧栏。
+                </p>
+              </div>
+            </li>
+            <li>
+              <span class="step-index">02</span>
+              <div>
+                <h4>连接，登录</h4>
+                <p>
+                  在侧栏配置下方公共服务器，或朋友提供的地址。注册后如需审批，等待管理员批准，再点击“批准后登录”。
+                </p>
+              </div>
+            </li>
+            <li>
+              <span class="step-index">03</span>
+              <div>
+                <h4>邀请，一起</h4>
+                <p>
+                  进入同一个房间，分享当前页。各自授权网站；领播者创建播放组，朋友打开对应页面并明确加入，开始跟随。
+                </p>
+              </div>
+            </li>
+          </ol>
+          <div class="connection-row">
+            <div class="server-copy">
+              <label for="server-address">本站公共服务器</label>
+              <div class="server-field">
+                <input
+                  id="server-address"
+                  type="text"
+                  value="https://syncaction.thomasthzh.top:58443"
+                  readonly
+                  spellcheck="false"
+                  aria-label="本站公共服务器地址"
+                /><button type="button" id="copy-server" aria-label="复制本站公共服务器地址">
+                  复制 <span aria-hidden="true">↗</span>
+                </button>
+              </div>
+              <p id="copy-status" role="status" aria-live="polite"></p>
+            </div>
+            <p class="upgrade-note">
+              已经安装？覆盖原文件夹后重新加载，保留原扩展身份与本地配置。<a
+                href="https://github.com/thomasthzh/SyncAction/blob/main/docs/client.md#安装和升级"
+                >查看升级步骤 <span aria-hidden="true">↗</span></a
+              >
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+    <footer class="site-footer content-width">
+      <div class="footer-top">
+        <a class="brand" href="#" aria-label="回到 SyncAction 首页"
+          ><img src="./assets/syncaction-symbol-light-v4.svg" width="25" height="25" alt="" /><span
+            >SyncAction</span
+          ></a
+        >
+        <p>天涯共此时</p>
+        <nav aria-label="更多资源">
+          <a href="https://github.com/thomasthzh/SyncAction">源代码</a
+          ><a href="https://github.com/thomasthzh/SyncAction/blob/main/docs/server.md">自行部署</a
+          ><a href="https://github.com/thomasthzh/SyncAction/issues">反馈</a><a href="https://profile.thomasthzh.top/">Thomas 主页 ↗</a>
+        </nav>
+      </div>
+      <div class="footer-bottom">
+        <p>
+          网站权限可随时在侧栏撤销；撤销会停止后续协作，已分享的信息不会自动删除。视频由各自网页播放，不传输屏幕或视频流。
+        </p>
+        <a href="./assets/syncaction-film-v6-30s.mp4" download
+          >下载宣传片 <span aria-hidden="true">↓</span></a
+        >
+      </div>
+      <details class="film-transcript">
+        <summary>影片文字说明</summary>
+        <p>
+          一个光标在已授权的视频网页浏览。第 3
+          秒，小林进入，在自己的设备上确认加入播放组，跟随暂停与进度调整。第 7.5
+          秒，小梅进入，一起分享并打开网页，再用画笔、光标和主动发送的弹幕交流。第 11.5
+          秒，小周进入，四人持续同屏。查看另一播放组不改变正在参与的组；邀请由接收者接受，入房申请由房主确认。短暂断线后恢复房间信息，媒体跟随单独呈现。新设备先配置服务器，注册并按规则等待批准，再登录；新网站需要先同意说明并允许权限，也能随时撤销。最后，四个光标围绕
+          SyncAction 品牌继续移动：天涯共此时。配乐为原创合成，无人声。
+        </p>
+      </details>
+    </footer>
+  </body>
+</html>

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#050506" />
+  <style>#sa-duet-ink stop { stop-color: #f5f5f7; }</style>
+  <g transform="translate(560 92) scale(1.6666666667) translate(-64 -56)">
+  <!-- brand:start -->
+<svg x="64" y="56" width="48" height="48" viewBox="0 0 128 128">
+  <title id="title">SyncAction</title>
+  <defs>
+    <linearGradient id="sa-duet-ink" x1="18" y1="18" x2="110" y2="112" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#454C58" />
+      <stop offset="1" stop-color="#181C25" />
+    </linearGradient>
+    <linearGradient id="sa-duet-blue" x1="20" y1="20" x2="110" y2="104" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#97DBFF" />
+      <stop offset="0.55" stop-color="#438FFF" />
+      <stop offset="1" stop-color="#4264E8" />
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke-width="21" stroke-linecap="round">
+    <path d="M84 27H59C40 27 27 40 27 59V77" stroke="url(#sa-duet-ink)" />
+    <path d="M44 101H69C88 101 101 88 101 69V51" stroke="url(#sa-duet-blue)" />
+  </g>
+</svg>
+  <!-- brand:end -->
+  </g>
+  <g font-family="Segoe UI,Microsoft YaHei,PingFang SC,sans-serif" text-anchor="middle">
+    <text x="600" y="218" font-size="23" font-weight="500" fill="#d5d5dd">SyncAction</text>
+    <text x="600" y="350" font-size="102" font-weight="600" letter-spacing="-5" fill="#f5f5f7">天涯共此时</text>
+    <text x="600" y="416" font-size="24" fill="#9b9ba7">把相隔，留在屏幕之外。</text>
+    <text x="600" y="550" font-size="17" fill="#7d7d8a">syncaction.thomasthzh.top</text>
+  </g>
+</svg>
