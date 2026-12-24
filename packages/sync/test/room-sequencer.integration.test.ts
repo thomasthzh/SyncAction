@@ -26,6 +26,12 @@ const outsiderId = "018f8f8e-4b5c-7d6e-8f90-123456789e32";
 const ownerDeviceId = "018f8f8e-4b5c-7d6e-8f90-123456789e33";
 const memberDeviceId = "018f8f8e-4b5c-7d6e-8f90-123456789e34";
 const outsiderDeviceId = "018f8f8e-4b5c-7d6e-8f90-123456789e35";
+const ownerSessionId = "018f8f8e-4b5c-7d6e-8f90-123456789e40";
+const memberSessionId = "018f8f8e-4b5c-7d6e-8f90-123456789e41";
+const outsiderSessionId = "018f8f8e-4b5c-7d6e-8f90-123456789e42";
+const ownerFamilyId = "018f8f8e-4b5c-7d6e-8f90-123456789e43";
+const memberFamilyId = "018f8f8e-4b5c-7d6e-8f90-123456789e44";
+const outsiderFamilyId = "018f8f8e-4b5c-7d6e-8f90-123456789e45";
 const spoofedDeviceId = "018f8f8e-4b5c-7d6e-8f90-123456789e36";
 const roomId = "018f8f8e-4b5c-7d6e-8f90-123456789e37" as RoomId;
 const firstTabId = "018f8f8e-4b5c-7d6e-8f90-123456789e38";
@@ -86,6 +92,44 @@ beforeEach(async () => {
     ])
     .execute();
   await db
+    .insertInto("deviceSessions")
+    .values([
+      {
+        id: ownerSessionId,
+        userId: ownerId,
+        deviceId: ownerDeviceId,
+        refreshTokenHash: "a".repeat(64),
+        tokenFamilyId: ownerFamilyId,
+        expiresAt: new Date(now.getTime() + 86_400_000),
+        usedAt: null,
+        revokedAt: null,
+        replacedBySessionId: null,
+      },
+      {
+        id: memberSessionId,
+        userId: memberId,
+        deviceId: memberDeviceId,
+        refreshTokenHash: "b".repeat(64),
+        tokenFamilyId: memberFamilyId,
+        expiresAt: new Date(now.getTime() + 86_400_000),
+        usedAt: null,
+        revokedAt: null,
+        replacedBySessionId: null,
+      },
+      {
+        id: outsiderSessionId,
+        userId: outsiderId,
+        deviceId: outsiderDeviceId,
+        refreshTokenHash: "c".repeat(64),
+        tokenFamilyId: outsiderFamilyId,
+        expiresAt: new Date(now.getTime() + 86_400_000),
+        usedAt: null,
+        revokedAt: null,
+        replacedBySessionId: null,
+      },
+    ])
+    .execute();
+  await db
     .insertInto("rooms")
     .values({ id: roomId, name: "Sequence Room", ownerUserId: ownerId, deletedAt: null })
     .execute();
@@ -111,6 +155,22 @@ async function linkAdministrator(userId: string): Promise<void> {
     })
     .execute();
 }
+
+const ownerPrincipal = {
+  userId: ownerId,
+  deviceId: ownerDeviceId,
+  sessionId: ownerSessionId,
+};
+const memberPrincipal = {
+  userId: memberId,
+  deviceId: memberDeviceId,
+  sessionId: memberSessionId,
+};
+const outsiderPrincipal = {
+  userId: outsiderId,
+  deviceId: outsiderDeviceId,
+  sessionId: outsiderSessionId,
+};
 
 function envelope(
   operation: DurableOperation,
@@ -270,7 +330,7 @@ describe("durable room operation sequencing", () => {
 
     for (const [index, operation] of operations.entries()) {
       const result = await sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope(operation, { baseServerSeq: index }),
       });
       expect(result).toMatchObject({
@@ -312,18 +372,18 @@ describe("durable room operation sequencing", () => {
       { clientOpId },
     );
     const first = await sequencer.commitOperation({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       envelope: original,
     });
     const replay = await sequencer.commitOperation({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       envelope: original,
     });
 
     expect(replay).toEqual({ ...first, deduplicated: true });
     await expect(
       sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: {
           ...original,
           operation: { ...original.operation, url: "https://example.com/changed" },
@@ -348,31 +408,31 @@ describe("durable room operation sequencing", () => {
     };
     await expect(
       sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope(create, { deviceId: spoofedDeviceId }),
       }),
     ).rejects.toMatchObject({ code: "DEVICE_MISMATCH" });
     await expect(
       sequencer.commitOperation({
-        principal: { userId: outsiderId, deviceId: outsiderDeviceId },
+        principal: outsiderPrincipal,
         envelope: envelope(create, { deviceId: outsiderDeviceId }),
       }),
     ).rejects.toMatchObject({ code: "ROOM_NOT_FOUND" });
     await expect(
       sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope(create, { roomEpoch: 1 }),
       }),
     ).rejects.toMatchObject({ code: "ROOM_EPOCH_MISMATCH" });
     await expect(
       sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope(create, { baseServerSeq: 1 }),
       }),
     ).rejects.toMatchObject({ code: "BASE_SEQUENCE_AHEAD" });
     await expect(
       sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope({
           type: "tab.navigate",
           logicalTabId: firstTabId as ClientOperationEnvelope["operation"]["logicalTabId"],
@@ -391,7 +451,7 @@ describe("durable room operation sequencing", () => {
     await db.updateTable("rooms").set({ deletedAt: now }).where("id", "=", roomId).execute();
     await expect(
       sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope(create),
       }),
     ).rejects.toMatchObject({ code: "ROOM_NOT_FOUND" });
@@ -401,10 +461,9 @@ describe("durable room operation sequencing", () => {
   it("serializes 100 concurrent creates and reconstructs the same state from the operation log", async () => {
     await linkAdministrator(ownerId);
     const submissions = Array.from({ length: 100 }, (_, index) => {
-      const deviceId = index % 2 === 0 ? ownerDeviceId : memberDeviceId;
-      const userId = index % 2 === 0 ? ownerId : memberId;
+      const principal = index % 2 === 0 ? ownerPrincipal : memberPrincipal;
       return sequencer.commitOperation({
-        principal: { userId, deviceId },
+        principal,
         envelope: envelope(
           {
             type: "tab.create",
@@ -412,7 +471,7 @@ describe("durable room operation sequencing", () => {
             url: `https://example.com/concurrent/${index}`,
             after: null,
           },
-          { deviceId },
+          { deviceId: principal.deviceId },
         ),
       });
     });
@@ -481,7 +540,7 @@ describe("ordinary room open-tab capacity", () => {
     for (let index = 0; index < 20; index += 1) {
       const submitted = envelope(createTab(), { baseServerSeq: index });
       await sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: submitted,
       });
       committedAtLimit = submitted;
@@ -491,7 +550,7 @@ describe("ordinary room open-tab capacity", () => {
       baseServerSeq: 20,
     });
     await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: {
         protocolVersion: 1,
         roomId,
@@ -504,7 +563,7 @@ describe("ordinary room open-tab capacity", () => {
 
     await expect(
       sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: rejected,
       }),
     ).rejects.toMatchObject({ code: "ROOM_TAB_LIMIT_REACHED" });
@@ -544,7 +603,7 @@ describe("ordinary room open-tab capacity", () => {
     );
 
     const replay = await sequencer.commitOperation({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       envelope: committedAtLimit!,
     });
     expect(replay.deduplicated).toBe(true);
@@ -556,7 +615,7 @@ describe("ordinary room open-tab capacity", () => {
     expect(Number(auditCount.count)).toBe(1);
 
     await sequencer.commitOperation({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       envelope: envelope(
         {
           type: "tab.close",
@@ -568,7 +627,7 @@ describe("ordinary room open-tab capacity", () => {
     });
     await expect(
       sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: rejected,
       }),
     ).resolves.toMatchObject({
@@ -582,7 +641,7 @@ describe("ordinary room open-tab capacity", () => {
     const existingLogicalTabId = randomUUID();
     for (let index = 0; index < 20; index += 1) {
       await sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope(createTab(index === 0 ? existingLogicalTabId : undefined), {
           baseServerSeq: index,
         }),
@@ -591,7 +650,7 @@ describe("ordinary room open-tab capacity", () => {
 
     await expect(
       sequencer.commitOperation({
-        principal: { userId: outsiderId, deviceId: outsiderDeviceId },
+        principal: outsiderPrincipal,
         envelope: envelope(createTab(), {
           deviceId: outsiderDeviceId,
           baseServerSeq: 20,
@@ -600,7 +659,7 @@ describe("ordinary room open-tab capacity", () => {
     ).rejects.toMatchObject({ code: "ROOM_NOT_FOUND" });
     await expect(
       sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: {
           ...envelope(createTab(), { baseServerSeq: 20 }),
           operation: {
@@ -612,7 +671,7 @@ describe("ordinary room open-tab capacity", () => {
     ).rejects.toMatchObject({ code: "INVALID_SYNC_MESSAGE" });
     await expect(
       sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope(createTab(existingLogicalTabId), {
           baseServerSeq: 20,
         }),
@@ -630,7 +689,7 @@ describe("ordinary room open-tab capacity", () => {
   it("serializes the twentieth tab across distinct sequencers", async () => {
     for (let index = 0; index < 19; index += 1) {
       await sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope(createTab(), { baseServerSeq: index }),
       });
     }
@@ -639,11 +698,11 @@ describe("ordinary room open-tab capacity", () => {
 
     const results = await Promise.allSettled([
       firstSequencer.commitOperation({
-        principal: { userId: ownerId, deviceId: ownerDeviceId },
+        principal: ownerPrincipal,
         envelope: envelope(createTab(), { deviceId: ownerDeviceId, baseServerSeq: 19 }),
       }),
       secondSequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope(createTab(), { baseServerSeq: 19 }),
       }),
     ]);
@@ -666,7 +725,7 @@ describe("ordinary room open-tab capacity", () => {
 
     for (let index = 0; index < 21; index += 1) {
       await sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope(createTab(), { baseServerSeq: index }),
       });
     }
@@ -686,7 +745,7 @@ describe("room synchronization recovery", () => {
   async function commitRecoveryOperations(count: number): Promise<void> {
     for (let index = 0; index < count; index += 1) {
       await sequencer.commitOperation({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         envelope: envelope({
           type: "tab.create",
           logicalTabId: randomUUID() as ClientOperationEnvelope["operation"]["logicalTabId"],
@@ -713,11 +772,11 @@ describe("room synchronization recovery", () => {
 
   it("returns and stores one sequence-zero snapshot for an empty room", async () => {
     const first = await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(0, 0),
     });
     const second = await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(0, 0),
     });
 
@@ -739,27 +798,27 @@ describe("room synchronization recovery", () => {
     await commitRecoveryOperations(3);
 
     const missed = await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(0, 1),
     });
     const current = await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(0, 3),
     });
     const unknownState = await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(0, 0),
     });
     const knownSequenceZero = await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(0, 0, true),
     });
     const epochMismatch = await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(99, 0),
     });
     const futureCursor = await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(0, 99),
     });
 
@@ -795,7 +854,7 @@ describe("room synchronization recovery", () => {
     const limitedSequencer = new RoomSequencer({ db, now: () => now, deltaLimit: 2 });
 
     const result = await limitedSequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(0, 1),
     });
 
@@ -813,7 +872,7 @@ describe("room synchronization recovery", () => {
       .execute();
 
     const result = await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(0, 1),
     });
 
@@ -828,7 +887,7 @@ describe("room synchronization recovery", () => {
 
     await expect(
       sequencer.synchronize({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         request: syncRequest(99, 0),
       }),
     ).rejects.toMatchObject({ code: "RECOVERY_REQUIRED" });
@@ -837,19 +896,139 @@ describe("room synchronization recovery", () => {
   it("reconstructs the exact current snapshot after the sequencer and database client restart", async () => {
     await commitRecoveryOperations(3);
     const beforeRestart = await sequencer.synchronize({
-      principal: { userId: memberId, deviceId: memberDeviceId },
+      principal: memberPrincipal,
       request: syncRequest(99, 0),
     });
     const restartedDb = createDatabase(connectionString);
     const restartedSequencer = new RoomSequencer({ db: restartedDb, now: () => now });
     try {
       const afterRestart = await restartedSequencer.synchronize({
-        principal: { userId: memberId, deviceId: memberDeviceId },
+        principal: memberPrincipal,
         request: syncRequest(99, 0),
       });
       expect(afterRestart).toEqual(beforeRestart);
     } finally {
       await restartedDb.destroy();
     }
+  });
+});
+
+describe("active device session enforcement", () => {
+  const syncRequest = {
+    protocolVersion: 1,
+    roomId,
+    roomEpoch: 0,
+    lastServerSeq: 0,
+    hasConfirmedSnapshot: false,
+  };
+
+  it("rejects revoked device sessions on synchronize and commitOperation without writes", async () => {
+    await db
+      .updateTable("deviceSessions")
+      .set({ revokedAt: now })
+      .where("id", "=", memberSessionId)
+      .execute();
+
+    await expect(
+      sequencer.synchronize({
+        principal: memberPrincipal,
+        request: syncRequest,
+      }),
+    ).rejects.toMatchObject({ code: "SYNC_AUTH_REQUIRED" });
+
+    await expect(
+      sequencer.commitOperation({
+        principal: memberPrincipal,
+        envelope: envelope(createTab()),
+      }),
+    ).rejects.toMatchObject({ code: "SYNC_AUTH_REQUIRED" });
+
+    expect(await persistedSummary()).toEqual({
+      serverSeq: 0,
+      roomEpoch: 0,
+      operationCount: 0,
+      clientOperationCount: 0,
+      tabCount: 0,
+    });
+  });
+
+  it("rejects expired device sessions on synchronize and commitOperation", async () => {
+    await db
+      .updateTable("deviceSessions")
+      .set({ expiresAt: now })
+      .where("id", "=", memberSessionId)
+      .execute();
+
+    await expect(
+      sequencer.synchronize({
+        principal: memberPrincipal,
+        request: syncRequest,
+      }),
+    ).rejects.toMatchObject({ code: "SYNC_AUTH_REQUIRED" });
+
+    await expect(
+      sequencer.commitOperation({
+        principal: memberPrincipal,
+        envelope: envelope(createTab()),
+      }),
+    ).rejects.toMatchObject({ code: "SYNC_AUTH_REQUIRED" });
+  });
+
+  it("accepts a rotated refresh-token successor in the same token family until revoked or expired", async () => {
+    const successorSessionId = "018f8f8e-4b5c-7d6e-8f90-123456789e46";
+    await db
+      .insertInto("deviceSessions")
+      .values({
+        id: successorSessionId,
+        userId: memberId,
+        deviceId: memberDeviceId,
+        refreshTokenHash: "d".repeat(64),
+        tokenFamilyId: memberFamilyId,
+        expiresAt: new Date(now.getTime() + 86_400_000),
+        usedAt: null,
+        revokedAt: null,
+        replacedBySessionId: null,
+      })
+      .execute();
+    await db
+      .updateTable("deviceSessions")
+      .set({ usedAt: now, replacedBySessionId: successorSessionId })
+      .where("id", "=", memberSessionId)
+      .execute();
+
+    const snapshot = await sequencer.synchronize({
+      principal: memberPrincipal,
+      request: syncRequest,
+    });
+    expect(RoomSnapshotMessageSchema.parse(snapshot)).toMatchObject({
+      type: "room.snapshot",
+      state: { roomId, serverSeq: 0 },
+    });
+
+    const committed = await sequencer.commitOperation({
+      principal: memberPrincipal,
+      envelope: envelope(createTab()),
+    });
+    expect(committed.ack.serverSeq).toBe(1);
+
+    await db
+      .updateTable("deviceSessions")
+      .set({ revokedAt: now })
+      .where("id", "=", successorSessionId)
+      .execute();
+
+    await expect(
+      sequencer.synchronize({
+        principal: memberPrincipal,
+        request: syncRequest,
+      }),
+    ).rejects.toMatchObject({ code: "SYNC_AUTH_REQUIRED" });
+
+    await expect(
+      sequencer.commitOperation({
+        principal: memberPrincipal,
+        envelope: envelope(createTab(), { baseServerSeq: 1 }),
+      }),
+    ).rejects.toMatchObject({ code: "SYNC_AUTH_REQUIRED" });
   });
 });

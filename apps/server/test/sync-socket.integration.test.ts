@@ -209,7 +209,9 @@ interface ActiveSession {
   userId: string;
   username: string;
   deviceId: string;
+  sessionId: string;
   accessToken: string;
+  refreshToken: string;
 }
 
 let db: ReturnType<typeof createDatabase>;
@@ -336,7 +338,9 @@ async function createActiveSession(username: string): Promise<ActiveSession> {
     userId: account.id,
     username,
     deviceId,
+    sessionId: session.sessionId,
     accessToken: session.accessToken,
+    refreshToken: session.refreshToken,
   };
 }
 
@@ -351,7 +355,9 @@ async function createAdditionalDeviceSession(account: ActiveSession): Promise<Ac
     userId: account.userId,
     username: account.username,
     deviceId,
+    sessionId: session.sessionId,
     accessToken: session.accessToken,
+    refreshToken: session.refreshToken,
   };
 }
 
@@ -3202,7 +3208,198 @@ describe("authenticated room socket transport", () => {
         .executeTakeFirstOrThrow(),
     ).toEqual({ count: 0 });
   });
+
+  it("disconnects a device socket on logout and stops room broadcasts while leaving other devices connected", async () => {
+    const owner = await createActiveSession("logout-owner");
+    const secondDevice = await createAdditionalDeviceSession(owner);
+    const room = await createSharedRoom(owner);
+    const firstSocket = createSocket(owner.accessToken);
+    const secondSocket = createSocket(secondDevice.accessToken);
+    await Promise.all([connect(firstSocket), connect(secondSocket)]);
+    await Promise.all([
+      firstSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      secondSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+    ]);
+
+    const firstBroadcasts: CommittedOperation[] = [];
+    firstSocket.on("op.committed", (operation) => firstBroadcasts.push(operation));
+    const disconnected = waitForDisconnect(firstSocket);
+
+    const logoutResponse = await fetch(`${baseUrl}/v1/auth/logout`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ refreshToken: owner.refreshToken }),
+    });
+    expect(logoutResponse.status).toBe(204);
+    await disconnected;
+    expect(firstSocket.connected).toBe(false);
+    expect(secondSocket.connected).toBe(true);
+
+    const committed = await secondSocket
+      .timeout(3_000)
+      .emitWithAck(
+        "operation.submit",
+        createEnvelope(secondDevice, room.id, 0, "https://example.com/after-logout"),
+      );
+    expect(committed).toMatchObject({ type: "op.ack", serverSeq: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(firstBroadcasts).toEqual([]);
+  });
+
+  it("rejects room.sync, operation.submit, and presence.update with SYNC_AUTH_REQUIRED and disconnects when a session is revoked or expired", async () => {
+    const owner = await createActiveSession("revoked-socket-owner");
+    const secondDevice = await createAdditionalDeviceSession(owner);
+    const thirdDevice = await createAdditionalDeviceSession(owner);
+    const room = await createSharedRoom(owner);
+
+    const syncSocket = createSocket(owner.accessToken);
+    const opSocket = createSocket(secondDevice.accessToken);
+    const presenceSocket = createSocket(thirdDevice.accessToken);
+    await Promise.all([connect(syncSocket), connect(opSocket), connect(presenceSocket)]);
+    await Promise.all([
+      syncSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      opSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      presenceSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+    ]);
+
+    await db
+      .updateTable("deviceSessions")
+      .set({ revokedAt: now })
+      .where("id", "in", [owner.sessionId, secondDevice.sessionId])
+      .execute();
+    await db
+      .updateTable("deviceSessions")
+      .set({ expiresAt: now })
+      .where("id", "=", thirdDevice.sessionId)
+      .execute();
+
+    const syncDisconnected = waitForDisconnect(syncSocket);
+    const syncResp = await syncSocket
+      .timeout(3_000)
+      .emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+    expect(syncResp).toMatchObject({ type: "sync.error", code: "SYNC_AUTH_REQUIRED" });
+    await syncDisconnected;
+    expect(syncSocket.connected).toBe(false);
+
+    const opDisconnected = waitForDisconnect(opSocket);
+    const opResp = await opSocket
+      .timeout(3_000)
+      .emitWithAck(
+        "operation.submit",
+        createEnvelope(secondDevice, room.id, 0, "https://example.com/revoked-device-marker"),
+      );
+    expect(opResp).toMatchObject({ type: "sync.error", code: "SYNC_AUTH_REQUIRED" });
+    await opDisconnected;
+    expect(opSocket.connected).toBe(false);
+
+    const presenceDisconnected = waitForDisconnect(presenceSocket);
+    const presenceResp = await presenceSocket.timeout(3_000).emitWithAck("presence.update", {
+      type: "presence.update",
+      protocolVersion: 1,
+      roomId: room.id,
+      logicalTabId: null,
+    });
+    expect(presenceResp).toMatchObject({ type: "sync.error", code: "SYNC_AUTH_REQUIRED" });
+    await presenceDisconnected;
+    expect(presenceSocket.connected).toBe(false);
+
+    expect(
+      await db
+        .selectFrom("roomOperations")
+        .select(({ fn }) => fn.countAll<number>().as("count"))
+        .where("roomId", "=", room.id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ count: 0 });
+  });
+
+  it("disconnects other device sockets on password change while keeping the caller's socket active", async () => {
+    const owner = await createActiveSession("password-owner");
+    const otherDevice = await createAdditionalDeviceSession(owner);
+    const room = await createSharedRoom(owner);
+    const callerSocket = createSocket(owner.accessToken);
+    const otherSocket = createSocket(otherDevice.accessToken);
+    await Promise.all([connect(callerSocket), connect(otherSocket)]);
+    await Promise.all([
+      callerSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+      otherSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0)),
+    ]);
+
+    const otherDisconnected = waitForDisconnect(otherSocket);
+    const response = await fetch(`${baseUrl}/v1/me/password`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${owner.accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        currentPassword: "correct horse battery",
+        newPassword: "new correct horse battery",
+      }),
+    });
+    expect(response.status).toBe(204);
+    await otherDisconnected;
+    expect(otherSocket.connected).toBe(false);
+    expect(callerSocket.connected).toBe(true);
+
+    const committed = await callerSocket
+      .timeout(3_000)
+      .emitWithAck(
+        "operation.submit",
+        createEnvelope(owner, room.id, 0, "https://example.com/caller-still-active"),
+      );
+    expect(committed).toMatchObject({ type: "op.ack", serverSeq: 1 });
+  });
+
+  it("keeps a socket active across refresh-token rotation and disconnects it when the rotated token logs out", async () => {
+    const owner = await createActiveSession("rotated-owner");
+    const room = await createSharedRoom(owner);
+    const socket = createSocket(owner.accessToken);
+    await connect(socket);
+    await socket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+    const refreshResponse = await fetch(`${baseUrl}/v1/auth/refresh`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ refreshToken: owner.refreshToken }),
+    });
+    expect(refreshResponse.status).toBe(200);
+    const rotated = (await refreshResponse.json()) as { refreshToken: string };
+
+    const synced = await socket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+    expect(synced).toMatchObject({ type: "room.snapshot" });
+
+    const committed = await socket
+      .timeout(3_000)
+      .emitWithAck(
+        "operation.submit",
+        createEnvelope(owner, room.id, 0, "https://example.com/after-refresh"),
+      );
+    expect(committed).toMatchObject({ type: "op.ack", serverSeq: 1 });
+
+    const disconnected = waitForDisconnect(socket);
+    const logoutResponse = await fetch(`${baseUrl}/v1/auth/logout`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ refreshToken: rotated.refreshToken }),
+    });
+    expect(logoutResponse.status).toBe(204);
+    await disconnected;
+    expect(socket.connected).toBe(false);
+  });
 });
+
+function waitForDisconnect(socket: TestSocket): Promise<void> {
+  if (!socket.connected) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Timed out waiting for disconnect")), 3_000);
+    socket.once("disconnect", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
 
 async function durablePointerCounts(roomId: string): Promise<{
   serverSeq: number;

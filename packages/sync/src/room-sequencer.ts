@@ -20,6 +20,7 @@ import { classifyOwner, lockCapacityPolicy, RoomError } from "@syncaction/rooms"
 import type { Transaction } from "kysely";
 import { SyncError } from "./errors.js";
 import { writeMaterializedState } from "./materializer.js";
+import { requireActiveDeviceSession } from "./session-validation.js";
 import { decodeMaterializedState, encodeSnapshotState } from "./state-codec.js";
 
 type SyncDatabase = ReturnType<typeof createDatabase>;
@@ -27,6 +28,7 @@ type SyncDatabase = ReturnType<typeof createDatabase>;
 export interface SyncPrincipal {
   userId: string;
   deviceId: string;
+  sessionId: string;
 }
 
 export interface CommitOperationInput {
@@ -113,6 +115,7 @@ export class RoomSequencer {
       const commitTransaction = async (
         transaction: Transaction<Database>,
       ): Promise<CommitTransactionOutcome> => {
+        await requireActiveDeviceSession(transaction, principal, this.#now());
         const capacityPolicy =
           envelope.operation.type === "tab.create" ? await lockCapacityPolicy(transaction) : null;
         const room = await transaction
@@ -320,6 +323,7 @@ export class RoomSequencer {
   ): Promise<SynchronizeRoomResult> {
     try {
       return await this.#db.transaction().execute(async (transaction) => {
+        await requireActiveDeviceSession(transaction, principal, this.#now());
         const room = await transaction
           .selectFrom("rooms")
           .select(["id", "roomEpoch", "serverSeq", "deletedAt"])

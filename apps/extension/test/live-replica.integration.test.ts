@@ -342,7 +342,7 @@ describe("live extension replica boundary", () => {
     await expect(
       client.coordinator.enqueueLocalOperation(createTabOperation("https://example.com/suspended")),
     ).rejects.toMatchObject({
-      code: "ROOM_NOT_FOUND",
+      code: "SYNC_AUTH_REQUIRED",
     });
 
     expect(client.coordinator.isActuatable()).toBe(false);

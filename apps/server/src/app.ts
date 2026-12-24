@@ -16,6 +16,8 @@ import {
   RoomPointerService,
   RoomPresenceService,
   StrokePreviewService,
+  SyncError,
+  requireActiveDeviceSession,
   type RoomSequencer,
 } from "@syncaction/sync";
 import Fastify, { type FastifyInstance } from "fastify";
@@ -63,11 +65,6 @@ export async function buildPublicApp(options: BuildPublicAppOptions): Promise<Fa
   const activation =
     options.activation ??
     new AccountActivationService({ db: options.db, accounts: options.accounts });
-  registerPublicAuthRoutes(app, {
-    accounts: options.accounts,
-    activation,
-    authRateLimitMax: options.authRateLimitMax ?? 10,
-  });
   registerMetaRoutes(app, {
     db: options.db,
     accounts: options.accounts,
@@ -144,12 +141,34 @@ export async function buildPublicApp(options: BuildPublicAppOptions): Promise<Fa
         .where("visibility", "=", "PUBLIC")
         .where("deletedAt", "is", null)
         .executeTakeFirst()) !== undefined,
+    isSessionActive: async (principal) => {
+      try {
+        await requireActiveDeviceSession(
+          options.db,
+          principal,
+          (options.now ?? (() => new Date()))(),
+        );
+        return true;
+      } catch (cause) {
+        if (cause instanceof SyncError && cause.code === "SYNC_AUTH_REQUIRED") {
+          return false;
+        }
+        throw cause;
+      }
+    },
     ...(options.operationRateLimitMax === undefined
       ? {}
       : { operationRateLimitMax: options.operationRateLimitMax }),
     ...(options.presenceSweepIntervalMs === undefined
       ? {}
       : { presenceSweepIntervalMs: options.presenceSweepIntervalMs }),
+  });
+  registerPublicAuthRoutes(app, {
+    accounts: options.accounts,
+    activation,
+    authRateLimitMax: options.authRateLimitMax ?? 10,
+    db: options.db,
+    onSessionRevoked: (scope) => syncSocket.disconnectRevokedSockets(scope),
   });
   registerPublicRoomRoutes(app, {
     accounts: options.accounts,

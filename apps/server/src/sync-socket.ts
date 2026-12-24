@@ -72,6 +72,7 @@ import {
   type RoomPresenceService,
   type RoomSequencer,
   type StrokePreviewService,
+  type SyncPrincipal,
 } from "@syncaction/sync";
 import type { FastifyInstance } from "fastify";
 import { isIP } from "node:net";
@@ -176,6 +177,7 @@ export interface AttachSyncSocketOptions {
   previews: StrokePreviewService;
   productEvents: RoomProductEventBus;
   isPublicRoom: (roomId: string) => Promise<boolean>;
+  isSessionActive?: (principal: SyncPrincipal) => Promise<boolean>;
   operationRateLimitMax?: number;
   operationRateLimitWindowMs?: number;
   presenceSweepIntervalMs?: number;
@@ -184,6 +186,7 @@ export interface AttachSyncSocketOptions {
 
 export interface AttachedSyncSocket {
   closeMediaRoom(roomId: unknown): void;
+  disconnectRevokedSockets(scope: { userId: string; deviceId?: string }): Promise<void>;
 }
 
 interface ErrorContext {
@@ -409,6 +412,7 @@ export function attachSyncSocket(
   }
 
   const submissionsByDevice = new Map<string, number[]>();
+  const socketsByUserId = new Map<string, Set<SyncSocket>>();
   const publicConnectionBuckets = new Map<string, PublicConnectionBucket>();
   const pointerFrames = new RoomPointerFrameService({ leases: options.pointers });
   let publicSocketReservations = 0;
@@ -867,7 +871,68 @@ export function attachSyncSocket(
     submissionsByDevice.set(key, recent);
   };
 
+  const registerUserSocket = (socket: SyncSocket): void => {
+    const userId = socket.data.principal.userId;
+    const sockets = socketsByUserId.get(userId);
+    if (sockets === undefined) {
+      socketsByUserId.set(userId, new Set([socket]));
+    } else {
+      sockets.add(socket);
+    }
+  };
+  const unregisterUserSocket = (socket: SyncSocket): void => {
+    const userId = socket.data.principal.userId;
+    const sockets = socketsByUserId.get(userId);
+    if (sockets === undefined) {
+      return;
+    }
+    sockets.delete(socket);
+    if (sockets.size === 0) {
+      socketsByUserId.delete(userId);
+    }
+  };
+  const disconnectRevokedSockets = async (scope: {
+    userId: string;
+    deviceId?: string;
+  }): Promise<void> => {
+    const userSockets = socketsByUserId.get(scope.userId);
+    if (userSockets === undefined || userSockets.size === 0) {
+      return;
+    }
+    const candidates = [...userSockets].filter(
+      (socket) => scope.deviceId === undefined || socket.data.principal.deviceId === scope.deviceId,
+    );
+    if (candidates.length === 0) {
+      return;
+    }
+    await Promise.all(
+      candidates.map(async (socket) => {
+        if (options.isSessionActive === undefined) {
+          socket.disconnect(true);
+          return;
+        }
+        try {
+          const active = await options.isSessionActive(socket.data.principal);
+          if (!active) {
+            socket.disconnect(true);
+          }
+        } catch (cause) {
+          app.log.warn(
+            {
+              cause,
+              socketId: socket.id,
+              userId: socket.data.principal.userId,
+              deviceId: socket.data.principal.deviceId,
+            },
+            "Failed to check active session for socket revocation",
+          );
+        }
+      }),
+    );
+  };
+
   io.on("connection", (socket) => {
+    registerUserSocket(socket);
     options.media.registerSocket(socket.id);
     socket.data.roomGeneration = 0;
     socket.data.roomTransitioning = false;
@@ -959,6 +1024,9 @@ export function attachSyncSocket(
           const message = toErrorMessage(cause, context);
           logFailure(socket, message);
           acknowledge(ack, message);
+          if (message.code === "SYNC_AUTH_REQUIRED") {
+            socket.disconnect(false);
+          }
         } finally {
           socket.data.roomTransitioning = false;
         }
@@ -1013,6 +1081,9 @@ export function attachSyncSocket(
         );
         logFailure(socket, message);
         acknowledge(ack, message);
+        if (message.code === "SYNC_AUTH_REQUIRED") {
+          socket.disconnect(false);
+        }
       }
     });
 
@@ -1079,6 +1150,9 @@ export function attachSyncSocket(
         const message = toErrorMessage(cause, context);
         logFailure(socket, message);
         acknowledge(ack, message);
+        if (message.code === "SYNC_AUTH_REQUIRED") {
+          socket.disconnect(false);
+        }
       }
     };
     socket.on("presence.update", handlePresenceUpdate);
@@ -1606,6 +1680,7 @@ export function attachSyncSocket(
     });
 
     socket.on("disconnect", () => {
+      unregisterUserSocket(socket);
       for (const [key, pending] of pendingPointerFrames) {
         if (pending.socket.id === socket.id) {
           pendingPointerFrames.delete(key);
@@ -1659,10 +1734,11 @@ export function attachSyncSocket(
     pendingPublicPlaybackRooms.clear();
     knownMediaRooms.clear();
     submissionsByDevice.clear();
+    socketsByUserId.clear();
     publicConnectionBuckets.clear();
     unsubscribeProductEvents();
     await io.close();
   });
 
-  return { closeMediaRoom };
+  return { closeMediaRoom, disconnectRevokedSockets };
 }
