@@ -85,10 +85,14 @@ export class RoomPointerService {
   readonly #leaseMs: number;
   readonly #minimumIntervalMs: number;
   readonly #maxRoomEntries: number;
-  readonly #legacyPointers = new Map<string, StoredPointer>();
-  readonly #leasesByIdentity = new Map<string, StoredLease>();
-  readonly #leaseIdentityById = new Map<string, string>();
+  readonly #legacyPointersByRoom = new Map<string, Map<string, StoredPointer>>();
+  readonly #leasesByRoom = new Map<string, Map<string, StoredLease>>();
+  readonly #leaseIdentityById = new Map<string, { roomId: string; memberKey: string }>();
+  readonly #legacyPointersBySocket = new Map<string, Map<string, Set<string>>>();
+  readonly #leasesBySocket = new Map<string, Map<string, Set<string>>>();
+  // Reclaimed by removeSocket() on socket disconnect.
   readonly #lastAcceptedAtBySocket = new Map<string, number>();
+  // Reclaimed by #deleteLease() on disconnect, lease replacement, or sweepLeases().
   readonly #legacyFrameSequenceByLease = new Map<string, number>();
 
   public constructor(options: RoomPointerServiceOptions) {
@@ -169,8 +173,8 @@ export class RoomPointerService {
     }
 
     this.#removeExpiredLegacyPointers(nowMs, update.roomId);
-    const key = pointerKey(update.roomId, identity.userId, identity.deviceId);
-    const existingLease = this.#leasesByIdentity.get(key);
+    const key = memberKey(identity.userId, identity.deviceId);
+    const existingLease = this.#leasesByRoom.get(update.roomId)?.get(key);
     const reuseLegacyLease =
       existingLease !== undefined &&
       existingLease.legacy &&
@@ -210,7 +214,7 @@ export class RoomPointerService {
       socketId,
       leaseId,
     };
-    this.#legacyPointers.set(key, pointer);
+    this.#setLegacyPointer(update.roomId, key, pointer);
     this.#lastAcceptedAtBySocket.set(socketId, nowMs);
     const frameSequence = (this.#legacyFrameSequenceByLease.get(leaseId) ?? 0) + 1;
     if (!Number.isSafeInteger(frameSequence)) {
@@ -280,11 +284,11 @@ export class RoomPointerService {
     const socketId = parseSocketId(input.socketId);
     const roomId = RoomIdSchema.parse(input.roomId);
     const leaseId = CanonicalUuidSchema.parse(input.leaseId);
-    const identityKey = this.#leaseIdentityById.get(leaseId);
-    if (identityKey === undefined) {
+    const identity = this.#leaseIdentityById.get(leaseId);
+    if (identity === undefined || identity.roomId !== roomId) {
       return null;
     }
-    const lease = this.#leasesByIdentity.get(identityKey);
+    const lease = this.#leasesByRoom.get(identity.roomId)?.get(identity.memberKey);
     const nowMs = this.#validatedNowMs();
     if (
       lease === undefined ||
@@ -303,10 +307,24 @@ export class RoomPointerService {
   public removeSocket(socketIdInput: unknown): PointerClearMessage[] {
     const socketId = parseSocketId(socketIdInput);
     const removed: StoredPointer[] = [];
-    for (const [key, pointer] of this.#legacyPointers) {
-      if (pointer.socketId === socketId) {
-        this.#legacyPointers.delete(key);
-        removed.push(pointer);
+    const roomsForSocket = this.#legacyPointersBySocket.get(socketId);
+    if (roomsForSocket !== undefined) {
+      this.#legacyPointersBySocket.delete(socketId);
+      for (const [roomId, memberKeys] of roomsForSocket) {
+        const roomPointers = this.#legacyPointersByRoom.get(roomId);
+        if (roomPointers === undefined) {
+          continue;
+        }
+        for (const key of memberKeys) {
+          const pointer = roomPointers.get(key);
+          if (pointer !== undefined && pointer.socketId === socketId) {
+            roomPointers.delete(key);
+            removed.push(pointer);
+          }
+        }
+        if (roomPointers.size === 0) {
+          this.#legacyPointersByRoom.delete(roomId);
+        }
       }
     }
     this.#lastAcceptedAtBySocket.delete(socketId);
@@ -316,10 +334,21 @@ export class RoomPointerService {
   public removeSocketLeases(socketIdInput: unknown): PointerLeaseClear[] {
     const socketId = parseSocketId(socketIdInput);
     const removed: StoredLease[] = [];
-    for (const [key, lease] of this.#leasesByIdentity) {
-      if (lease.socketId === socketId) {
-        this.#deleteLease(key, lease);
-        removed.push(lease);
+    const roomsForSocket = this.#leasesBySocket.get(socketId);
+    if (roomsForSocket !== undefined) {
+      this.#leasesBySocket.delete(socketId);
+      for (const [roomId, memberKeys] of roomsForSocket) {
+        const roomLeases = this.#leasesByRoom.get(roomId);
+        if (roomLeases === undefined) {
+          continue;
+        }
+        for (const key of memberKeys) {
+          const lease = roomLeases.get(key);
+          if (lease !== undefined && lease.socketId === socketId) {
+            this.#deleteLease(roomId, key, lease, roomLeases);
+            removed.push(lease);
+          }
+        }
       }
     }
     return removed.map(toLeaseClear).sort(compareLeaseClears);
@@ -342,10 +371,14 @@ export class RoomPointerService {
     nowMs: number;
     legacy: boolean;
   }): PointerLeaseResult {
-    const key = pointerKey(input.update.roomId, input.identity.userId, input.identity.deviceId);
-    const existing = this.#leasesByIdentity.get(key);
+    const roomId = input.update.roomId;
+    const key = memberKey(input.identity.userId, input.identity.deviceId);
+    const existing = this.#leasesByRoom.get(roomId)?.get(key);
     const collidingIdentity = this.#leaseIdentityById.get(input.update.leaseId);
-    if (collidingIdentity !== undefined && collidingIdentity !== key) {
+    if (
+      collidingIdentity !== undefined &&
+      (collidingIdentity.roomId !== roomId || collidingIdentity.memberKey !== key)
+    ) {
       throw new SyncError("INVALID_SYNC_MESSAGE");
     }
     if (
@@ -358,7 +391,7 @@ export class RoomPointerService {
     }
     if (
       existing === undefined &&
-      this.#roomLeases(input.update.roomId, input.nowMs).length >= this.#maxRoomEntries
+      this.#roomLeases(roomId, input.nowMs).length >= this.#maxRoomEntries
     ) {
       throw new SyncError("OPERATION_RATE_LIMITED");
     }
@@ -371,15 +404,15 @@ export class RoomPointerService {
     let legacyClear: PointerClearMessage | null = null;
     if (existing !== undefined && existing.leaseId !== input.update.leaseId) {
       replaced = toLeaseClear(existing);
-      this.#deleteLease(key, existing);
-      const legacyPointer = this.#legacyPointers.get(key);
+      this.#deleteLease(roomId, key, existing);
+      const legacyPointer = this.#legacyPointersByRoom.get(roomId)?.get(key);
       if (legacyPointer?.leaseId === existing.leaseId) {
-        this.#legacyPointers.delete(key);
+        this.#deleteLegacyPointer(roomId, key, legacyPointer);
         legacyClear = toClearMessage(legacyPointer);
       }
     }
     const lease: StoredLease = {
-      roomId: input.update.roomId,
+      roomId,
       userId: input.identity.userId,
       username: input.identity.username,
       displayName: input.identity.displayName,
@@ -393,8 +426,7 @@ export class RoomPointerService {
       socketId: input.socketId,
       legacy: input.legacy,
     };
-    this.#leasesByIdentity.set(key, lease);
-    this.#leaseIdentityById.set(lease.leaseId, key);
+    this.#setLease(roomId, key, lease);
     return {
       ack: PointerLeaseAckSchema.parse({
         type: "pointer.lease.ack",
@@ -415,32 +447,97 @@ export class RoomPointerService {
     };
   }
 
+  #setLegacyPointer(roomId: string, key: string, pointer: StoredPointer): void {
+    let roomPointers = this.#legacyPointersByRoom.get(roomId);
+    if (roomPointers === undefined) {
+      roomPointers = new Map();
+      this.#legacyPointersByRoom.set(roomId, roomPointers);
+    }
+    const previous = roomPointers.get(key);
+    if (previous !== undefined && previous.socketId !== pointer.socketId) {
+      unindexSocketMember(this.#legacyPointersBySocket, previous.socketId, roomId, key);
+    }
+    roomPointers.set(key, pointer);
+    indexSocketMember(this.#legacyPointersBySocket, pointer.socketId, roomId, key);
+  }
+
+  #deleteLegacyPointer(
+    roomId: string,
+    key: string,
+    pointer: StoredPointer,
+    roomPointers?: Map<string, StoredPointer>,
+  ): void {
+    const pointers = roomPointers ?? this.#legacyPointersByRoom.get(roomId);
+    if (pointers !== undefined) {
+      pointers.delete(key);
+      if (pointers.size === 0) {
+        this.#legacyPointersByRoom.delete(roomId);
+      }
+    }
+    unindexSocketMember(this.#legacyPointersBySocket, pointer.socketId, roomId, key);
+  }
+
+  #setLease(roomId: string, key: string, lease: StoredLease): void {
+    let roomLeases = this.#leasesByRoom.get(roomId);
+    if (roomLeases === undefined) {
+      roomLeases = new Map();
+      this.#leasesByRoom.set(roomId, roomLeases);
+    }
+    const previous = roomLeases.get(key);
+    if (previous !== undefined && previous.socketId !== lease.socketId) {
+      unindexSocketMember(this.#leasesBySocket, previous.socketId, roomId, key);
+    }
+    roomLeases.set(key, lease);
+    this.#leaseIdentityById.set(lease.leaseId, { roomId, memberKey: key });
+    indexSocketMember(this.#leasesBySocket, lease.socketId, roomId, key);
+  }
+
   #roomLegacyPointers(roomId: string): StoredPointer[] {
-    const prefix = `${roomId}:`;
-    return [...this.#legacyPointers.entries()]
-      .filter(([key]) => key.startsWith(prefix))
-      .map(([, pointer]) => pointer);
+    const roomPointers = this.#legacyPointersByRoom.get(roomId);
+    if (roomPointers === undefined) {
+      return [];
+    }
+    return [...roomPointers.values()];
   }
 
   #roomLeases(roomId: string, nowMs?: number): StoredLease[] {
-    const prefix = `${roomId}:`;
-    return [...this.#leasesByIdentity.entries()]
-      .filter(
-        ([key, lease]) =>
-          key.startsWith(prefix) && (nowMs === undefined || lease.expiresAt > nowMs),
-      )
-      .map(([, lease]) => lease);
+    const roomLeases = this.#leasesByRoom.get(roomId);
+    if (roomLeases === undefined) {
+      return [];
+    }
+    if (nowMs === undefined) {
+      return [...roomLeases.values()];
+    }
+    const active: StoredLease[] = [];
+    for (const lease of roomLeases.values()) {
+      if (lease.expiresAt > nowMs) {
+        active.push(lease);
+      }
+    }
+    return active;
   }
 
   #removeExpiredLegacyPointers(nowMs: number, onlyRoomId?: string): StoredPointer[] {
     const removed: StoredPointer[] = [];
-    for (const [key, pointer] of this.#legacyPointers) {
-      if (
-        (onlyRoomId === undefined || key.startsWith(`${onlyRoomId}:`)) &&
-        pointer.expiresAt <= nowMs
-      ) {
-        this.#legacyPointers.delete(key);
-        removed.push(pointer);
+    if (onlyRoomId !== undefined) {
+      const roomPointers = this.#legacyPointersByRoom.get(onlyRoomId);
+      if (roomPointers === undefined) {
+        return removed;
+      }
+      for (const [key, pointer] of roomPointers) {
+        if (pointer.expiresAt <= nowMs) {
+          this.#deleteLegacyPointer(onlyRoomId, key, pointer, roomPointers);
+          removed.push(pointer);
+        }
+      }
+      return removed;
+    }
+    for (const [roomId, roomPointers] of this.#legacyPointersByRoom) {
+      for (const [key, pointer] of roomPointers) {
+        if (pointer.expiresAt <= nowMs) {
+          this.#deleteLegacyPointer(roomId, key, pointer, roomPointers);
+          removed.push(pointer);
+        }
       }
     }
     return removed;
@@ -448,23 +545,48 @@ export class RoomPointerService {
 
   #removeExpiredLeases(nowMs: number, onlyRoomId?: string): StoredLease[] {
     const removed: StoredLease[] = [];
-    for (const [key, lease] of this.#leasesByIdentity) {
-      if (
-        (onlyRoomId === undefined || key.startsWith(`${onlyRoomId}:`)) &&
-        lease.expiresAt <= nowMs
-      ) {
-        this.#deleteLease(key, lease);
-        removed.push(lease);
+    if (onlyRoomId !== undefined) {
+      const roomLeases = this.#leasesByRoom.get(onlyRoomId);
+      if (roomLeases === undefined) {
+        return removed;
+      }
+      for (const [key, lease] of roomLeases) {
+        if (lease.expiresAt <= nowMs) {
+          this.#deleteLease(onlyRoomId, key, lease, roomLeases);
+          removed.push(lease);
+        }
+      }
+      return removed;
+    }
+    for (const [roomId, roomLeases] of this.#leasesByRoom) {
+      for (const [key, lease] of roomLeases) {
+        if (lease.expiresAt <= nowMs) {
+          this.#deleteLease(roomId, key, lease, roomLeases);
+          removed.push(lease);
+        }
       }
     }
     return removed;
   }
 
-  #deleteLease(key: string, lease: StoredLease): void {
-    this.#leasesByIdentity.delete(key);
-    if (this.#leaseIdentityById.get(lease.leaseId) === key) {
+  #deleteLease(
+    roomId: string,
+    key: string,
+    lease: StoredLease,
+    roomLeases?: Map<string, StoredLease>,
+  ): void {
+    const leases = roomLeases ?? this.#leasesByRoom.get(roomId);
+    if (leases !== undefined) {
+      leases.delete(key);
+      if (leases.size === 0) {
+        this.#leasesByRoom.delete(roomId);
+      }
+    }
+    const indexed = this.#leaseIdentityById.get(lease.leaseId);
+    if (indexed !== undefined && indexed.roomId === roomId && indexed.memberKey === key) {
       this.#leaseIdentityById.delete(lease.leaseId);
     }
+    unindexSocketMember(this.#leasesBySocket, lease.socketId, roomId, key);
     this.#legacyFrameSequenceByLease.delete(lease.leaseId);
   }
 
@@ -510,8 +632,51 @@ function droppedAck(roomId: string): PointerAck {
   });
 }
 
-function pointerKey(roomId: string, userId: string, deviceId: string): string {
-  return `${roomId}:${userId}:${deviceId}`;
+// Both userId and deviceId are validated UUIDs (via PresenceRecord) and cannot contain ":".
+function memberKey(userId: string, deviceId: string): string {
+  return `${userId}:${deviceId}`;
+}
+
+function indexSocketMember(
+  index: Map<string, Map<string, Set<string>>>,
+  socketId: string,
+  roomId: string,
+  key: string,
+): void {
+  let rooms = index.get(socketId);
+  if (rooms === undefined) {
+    rooms = new Map();
+    index.set(socketId, rooms);
+  }
+  let members = rooms.get(roomId);
+  if (members === undefined) {
+    members = new Set();
+    rooms.set(roomId, members);
+  }
+  members.add(key);
+}
+
+function unindexSocketMember(
+  index: Map<string, Map<string, Set<string>>>,
+  socketId: string,
+  roomId: string,
+  key: string,
+): void {
+  const rooms = index.get(socketId);
+  if (rooms === undefined) {
+    return;
+  }
+  const members = rooms.get(roomId);
+  if (members === undefined) {
+    return;
+  }
+  members.delete(key);
+  if (members.size === 0) {
+    rooms.delete(roomId);
+    if (rooms.size === 0) {
+      index.delete(socketId);
+    }
+  }
 }
 
 function pointerColor(userId: string): string {
