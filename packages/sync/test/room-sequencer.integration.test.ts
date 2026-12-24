@@ -974,25 +974,41 @@ describe("active device session enforcement", () => {
     ).rejects.toMatchObject({ code: "SYNC_AUTH_REQUIRED" });
   });
 
-  it("accepts a rotated refresh-token successor in the same token family until revoked or expired", async () => {
-    const successorSessionId = "018f8f8e-4b5c-7d6e-8f90-123456789e46";
+  it("accepts a rotated refresh-token successor across multiple generations until revoked or expired", async () => {
+    const gen2SessionId = "018f8f8e-4b5c-7d6e-8f90-123456789e46";
+    const gen3SessionId = "018f8f8e-4b5c-7d6e-8f90-123456789e47";
     await db
       .insertInto("deviceSessions")
-      .values({
-        id: successorSessionId,
-        userId: memberId,
-        deviceId: memberDeviceId,
-        refreshTokenHash: "d".repeat(64),
-        tokenFamilyId: memberFamilyId,
-        expiresAt: new Date(now.getTime() + 86_400_000),
-        usedAt: null,
-        revokedAt: null,
-        replacedBySessionId: null,
-      })
+      .values([
+        {
+          id: gen2SessionId,
+          userId: memberId,
+          deviceId: memberDeviceId,
+          refreshTokenHash: "d".repeat(64),
+          tokenFamilyId: memberFamilyId,
+          generation: 2,
+          expiresAt: new Date(now.getTime() + 86_400_000),
+          usedAt: now,
+          revokedAt: null,
+          replacedBySessionId: gen3SessionId,
+        },
+        {
+          id: gen3SessionId,
+          userId: memberId,
+          deviceId: memberDeviceId,
+          refreshTokenHash: "e".repeat(64),
+          tokenFamilyId: memberFamilyId,
+          generation: 3,
+          expiresAt: new Date(now.getTime() + 86_400_000),
+          usedAt: null,
+          revokedAt: null,
+          replacedBySessionId: null,
+        },
+      ])
       .execute();
     await db
       .updateTable("deviceSessions")
-      .set({ usedAt: now, replacedBySessionId: successorSessionId })
+      .set({ usedAt: now, replacedBySessionId: gen2SessionId })
       .where("id", "=", memberSessionId)
       .execute();
 
@@ -1014,7 +1030,7 @@ describe("active device session enforcement", () => {
     await db
       .updateTable("deviceSessions")
       .set({ revokedAt: now })
-      .where("id", "=", successorSessionId)
+      .where("id", "=", gen3SessionId)
       .execute();
 
     await expect(

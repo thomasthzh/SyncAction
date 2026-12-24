@@ -276,6 +276,9 @@ importers:
       '@syncaction/domain':
         specifier: workspace:*
         version: link:../domain
+      '@syncaction/identity':
+        specifier: workspace:*
+        version: link:../identity
       '@syncaction/media':
         specifier: workspace:*
         version: link:../media

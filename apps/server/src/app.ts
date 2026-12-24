@@ -1,6 +1,10 @@
 import rateLimit from "@fastify/rate-limit";
 import type { createDatabase } from "@syncaction/database";
-import { AccountActivationService, type AccountService } from "@syncaction/identity";
+import {
+  AccountActivationService,
+  type AccountService,
+  type SessionRevocationEventBus,
+} from "@syncaction/identity";
 import {
   NotificationService,
   RoomDiscoveryService,
@@ -45,11 +49,22 @@ export interface BuildPublicAppOptions {
   danmaku?: DanmakuService;
   previews?: StrokePreviewService;
   productEvents?: RoomProductEventBus;
+  revocationEvents?: SessionRevocationEventBus;
   notifications?: NotificationService;
   discovery?: RoomDiscoveryService;
   authRateLimitMax?: number;
   operationRateLimitMax?: number;
   presenceSweepIntervalMs?: number;
+  sessionSweepIntervalMs?: number;
+  sessionCheckTimeoutMs?: number;
+  sessionCheckMaxRetries?: number;
+  sessionCheckRetryDelayMs?: number;
+  sessionCheckConcurrency?: number;
+  checkSessionActive?: (principal: {
+    userId: string;
+    deviceId: string;
+    sessionId: string;
+  }) => Promise<{ active: boolean; expiresAt?: Date | null }>;
   logger?: boolean;
   readinessCheck?: () => Promise<void>;
   now?: () => Date;
@@ -123,6 +138,7 @@ export async function buildPublicApp(options: BuildPublicAppOptions): Promise<Fa
       onlineUserIds: () => presence.onlineUserIds(),
       hasActivePlayback: (roomId) => media.hasActivePlayback(roomId),
     });
+  const revocationEvents = options.revocationEvents ?? options.accounts.revocationEvents;
   const syncSocket = attachSyncSocket(app, {
     accounts: options.accounts,
     sequencer: options.sequencer,
@@ -133,6 +149,7 @@ export async function buildPublicApp(options: BuildPublicAppOptions): Promise<Fa
     danmaku,
     previews,
     productEvents,
+    revocationEvents,
     isPublicRoom: async (roomId) =>
       (await options.db
         .selectFrom("rooms")
@@ -141,34 +158,49 @@ export async function buildPublicApp(options: BuildPublicAppOptions): Promise<Fa
         .where("visibility", "=", "PUBLIC")
         .where("deletedAt", "is", null)
         .executeTakeFirst()) !== undefined,
-    isSessionActive: async (principal) => {
-      try {
-        await requireActiveDeviceSession(
-          options.db,
-          principal,
-          (options.now ?? (() => new Date()))(),
-        );
-        return true;
-      } catch (cause) {
-        if (cause instanceof SyncError && cause.code === "SYNC_AUTH_REQUIRED") {
-          return false;
+    checkSessionActive:
+      options.checkSessionActive ??
+      (async (principal) => {
+        try {
+          const activeSession = await requireActiveDeviceSession(
+            options.db,
+            principal,
+            (options.now ?? (() => new Date()))(),
+          );
+          return { active: true, expiresAt: activeSession.expiresAt };
+        } catch (cause) {
+          if (cause instanceof SyncError && cause.code === "SYNC_AUTH_REQUIRED") {
+            return { active: false };
+          }
+          throw cause;
         }
-        throw cause;
-      }
-    },
+      }),
     ...(options.operationRateLimitMax === undefined
       ? {}
       : { operationRateLimitMax: options.operationRateLimitMax }),
     ...(options.presenceSweepIntervalMs === undefined
       ? {}
       : { presenceSweepIntervalMs: options.presenceSweepIntervalMs }),
+    ...(options.sessionSweepIntervalMs === undefined
+      ? {}
+      : { sessionSweepIntervalMs: options.sessionSweepIntervalMs }),
+    ...(options.sessionCheckTimeoutMs === undefined
+      ? {}
+      : { sessionCheckTimeoutMs: options.sessionCheckTimeoutMs }),
+    ...(options.sessionCheckMaxRetries === undefined
+      ? {}
+      : { sessionCheckMaxRetries: options.sessionCheckMaxRetries }),
+    ...(options.sessionCheckRetryDelayMs === undefined
+      ? {}
+      : { sessionCheckRetryDelayMs: options.sessionCheckRetryDelayMs }),
+    ...(options.sessionCheckConcurrency === undefined
+      ? {}
+      : { sessionCheckConcurrency: options.sessionCheckConcurrency }),
   });
   registerPublicAuthRoutes(app, {
     accounts: options.accounts,
     activation,
     authRateLimitMax: options.authRateLimitMax ?? 10,
-    db: options.db,
-    onSessionRevoked: (scope) => syncSocket.disconnectRevokedSockets(scope),
   });
   registerPublicRoomRoutes(app, {
     accounts: options.accounts,

@@ -1,6 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { createDatabase, migrateToLatest } from "@syncaction/database";
-import { AccountService, createAccessTokenCodec } from "@syncaction/identity";
+import {
+  createDatabase,
+  createDatabaseNotificationListener,
+  migrateToLatest,
+} from "@syncaction/database";
+import {
+  AccountService,
+  createAccessTokenCodec,
+  parseSessionRevocationPayload,
+  SESSION_REVOCATION_PG_CHANNEL,
+  SessionRevocationEventBus,
+} from "@syncaction/identity";
 import {
   AnnotationAckSchema,
   AnnotationAckV2Schema,
@@ -3385,6 +3395,251 @@ describe("authenticated room socket transport", () => {
     expect(logoutResponse.status).toBe(204);
     await disconnected;
     expect(socket.connected).toBe(false);
+  });
+
+  it("disconnects active sockets when a replayed refresh token revokes the token family", async () => {
+    const owner = await createActiveSession("replay-owner");
+    const room = await createSharedRoom(owner);
+    const socket = createSocket(owner.accessToken);
+    await connect(socket);
+    await socket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+    const firstRefresh = await fetch(`${baseUrl}/v1/auth/refresh`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ refreshToken: owner.refreshToken }),
+    });
+    expect(firstRefresh.status).toBe(200);
+    expect(socket.connected).toBe(true);
+
+    const disconnected = waitForDisconnect(socket);
+    const replayRefresh = await fetch(`${baseUrl}/v1/auth/refresh`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ refreshToken: owner.refreshToken }),
+    });
+    expect(replayRefresh.status).toBe(401);
+    await disconnected;
+    expect(socket.connected).toBe(false);
+  });
+
+  it("disconnects idle sockets automatically when their session naturally expires", async () => {
+    let currentTime = new Date(now.getTime());
+    const localProductEvents = new RoomProductEventBus();
+    const localNotifications = new NotificationService({ db, events: localProductEvents });
+    const localRooms = new RoomService({
+      db,
+      notifications: localNotifications,
+      events: localProductEvents,
+      now: () => currentTime,
+    });
+    const localSequencer = new RoomSequencer({ db, now: () => currentTime });
+    const localApp = await buildPublicApp({
+      db,
+      accounts,
+      rooms: localRooms,
+      sequencer: localSequencer,
+      annotationHmacKey,
+      productEvents: localProductEvents,
+      notifications: localNotifications,
+      logger: false,
+      now: () => currentTime,
+      sessionSweepIntervalMs: 80,
+    });
+    const localBaseUrl = await localApp.listen({ host: "127.0.0.1", port: 0 });
+    const localSockets: TestSocket[] = [];
+    try {
+      const owner = await createActiveSession("idle-expiry-owner");
+      const room = await createSharedRoom(owner);
+      const idleSocket: TestSocket = io(localBaseUrl, {
+        auth: { accessToken: owner.accessToken },
+        forceNew: true,
+        reconnection: false,
+        transports: ["websocket"],
+      });
+      localSockets.push(idleSocket);
+      await connect(idleSocket);
+      await idleSocket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+      const disconnected = waitForDisconnect(idleSocket);
+      currentTime = new Date(now.getTime() + 31 * 24 * 60 * 60 * 1_000);
+      await disconnected;
+      expect(idleSocket.connected).toBe(false);
+    } finally {
+      for (const socket of localSockets) {
+        socket.disconnect();
+      }
+      await localApp.close();
+    }
+  });
+
+  it("fails closed after bounded retry when session check errors, and deduplicates with bounded concurrency", async () => {
+    const owner = await createActiveSession("fail-closed-owner");
+    const secondDevice = await createAdditionalDeviceSession(owner);
+    const localRevocationEvents = new SessionRevocationEventBus();
+    let checkCalls = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const seenPrincipals = new Map<string, number>();
+    const localProductEvents = new RoomProductEventBus();
+    const localNotifications = new NotificationService({ db, events: localProductEvents });
+    const localRooms = new RoomService({
+      db,
+      notifications: localNotifications,
+      events: localProductEvents,
+      now: () => now,
+    });
+    const localSequencer = new RoomSequencer({ db, now: () => now });
+    const localApp = await buildPublicApp({
+      db,
+      accounts,
+      rooms: localRooms,
+      sequencer: localSequencer,
+      annotationHmacKey,
+      productEvents: localProductEvents,
+      revocationEvents: localRevocationEvents,
+      notifications: localNotifications,
+      logger: false,
+      now: () => now,
+      sessionSweepIntervalMs: 300_000,
+      sessionCheckMaxRetries: 1,
+      sessionCheckRetryDelayMs: 10,
+      sessionCheckConcurrency: 1,
+      checkSessionActive: async (principal) => {
+        checkCalls += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        const key = `${principal.userId}:${principal.deviceId}:${principal.sessionId}`;
+        seenPrincipals.set(key, (seenPrincipals.get(key) ?? 0) + 1);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        inFlight -= 1;
+        if (principal.deviceId === owner.deviceId) {
+          throw new Error("Simulated transient/persistent DB failure");
+        }
+        return { active: true, expiresAt: new Date(now.getTime() + 86_400_000) };
+      },
+    });
+    const localBaseUrl = await localApp.listen({ host: "127.0.0.1", port: 0 });
+    const localSockets: TestSocket[] = [];
+    try {
+      const socketA1: TestSocket = io(localBaseUrl, {
+        auth: { accessToken: owner.accessToken },
+        forceNew: true,
+        reconnection: false,
+        transports: ["websocket"],
+      });
+      const socketA2: TestSocket = io(localBaseUrl, {
+        auth: { accessToken: owner.accessToken },
+        forceNew: true,
+        reconnection: false,
+        transports: ["websocket"],
+      });
+      const socketB: TestSocket = io(localBaseUrl, {
+        auth: { accessToken: secondDevice.accessToken },
+        forceNew: true,
+        reconnection: false,
+        transports: ["websocket"],
+      });
+      localSockets.push(socketA1, socketA2, socketB);
+      await Promise.all([connect(socketA1), connect(socketA2), connect(socketB)]);
+
+      const a1Disconnected = waitForDisconnect(socketA1);
+      const a2Disconnected = waitForDisconnect(socketA2);
+      localRevocationEvents.publish({ userId: owner.userId, reason: "PASSWORD_CHANGED" });
+      await Promise.all([a1Disconnected, a2Disconnected]);
+
+      expect(socketA1.connected).toBe(false);
+      expect(socketA2.connected).toBe(false);
+      expect(socketB.connected).toBe(true);
+      // Owner's 2 sockets share the same (userId, deviceId, sessionId) triple:
+      // 1 initial attempt + 1 retry = 2 calls; secondDevice = 1 call => 3 calls total.
+      expect(checkCalls).toBe(3);
+      expect(maxInFlight).toBe(1);
+      expect(seenPrincipals.get(`${owner.userId}:${owner.deviceId}:${owner.sessionId}`)).toBe(2);
+      expect(
+        seenPrincipals.get(
+          `${secondDevice.userId}:${secondDevice.deviceId}:${secondDevice.sessionId}`,
+        ),
+      ).toBe(1);
+    } finally {
+      for (const socket of localSockets) {
+        socket.disconnect();
+      }
+      await localApp.close();
+    }
+  });
+
+  it("disconnects sockets across independent processes via PostgreSQL LISTEN/NOTIFY", async () => {
+    const owner = await createActiveSession("cross-process-owner");
+    const room = await createSharedRoom(owner);
+    const replicaRevocationEvents = new SessionRevocationEventBus();
+    const localProductEvents = new RoomProductEventBus();
+    const localNotifications = new NotificationService({ db, events: localProductEvents });
+    const localRooms = new RoomService({
+      db,
+      notifications: localNotifications,
+      events: localProductEvents,
+      now: () => now,
+    });
+    const localSequencer = new RoomSequencer({ db, now: () => now });
+    const localApp = await buildPublicApp({
+      db,
+      accounts,
+      rooms: localRooms,
+      sequencer: localSequencer,
+      annotationHmacKey,
+      productEvents: localProductEvents,
+      revocationEvents: replicaRevocationEvents,
+      notifications: localNotifications,
+      logger: false,
+      now: () => now,
+      sessionSweepIntervalMs: 300_000,
+    });
+    const listener = createDatabaseNotificationListener({
+      connectionString,
+      channel: SESSION_REVOCATION_PG_CHANNEL,
+      onNotification: (payload) => {
+        const event = parseSessionRevocationPayload(payload);
+        if (event !== null) {
+          replicaRevocationEvents.publish(event);
+        }
+      },
+    });
+    await listener.start();
+    const localBaseUrl = await localApp.listen({ host: "127.0.0.1", port: 0 });
+    const localSockets: TestSocket[] = [];
+    try {
+      const socket: TestSocket = io(localBaseUrl, {
+        auth: { accessToken: owner.accessToken },
+        forceNew: true,
+        reconnection: false,
+        transports: ["websocket"],
+      });
+      localSockets.push(socket);
+      await connect(socket);
+      await socket.timeout(3_000).emitWithAck("room.sync", syncRequest(room.id, 0, 0));
+
+      // Separate AccountService with no shared in-memory bus simulates another server replica.
+      const otherReplicaAccounts = new AccountService({
+        db,
+        accessTokens: createAccessTokenCodec({
+          issuer: "syncaction-test",
+          audience: "syncaction-extension-test",
+          secret: new Uint8Array(32).fill(17),
+        }),
+        now: () => now,
+      });
+      const disconnected = waitForDisconnect(socket);
+      await otherReplicaAccounts.logout({ refreshToken: owner.refreshToken });
+      await disconnected;
+      expect(socket.connected).toBe(false);
+    } finally {
+      for (const socket of localSockets) {
+        socket.disconnect();
+      }
+      await listener.close();
+      await localApp.close();
+    }
   });
 });
 

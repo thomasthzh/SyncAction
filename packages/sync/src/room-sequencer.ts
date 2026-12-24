@@ -115,7 +115,7 @@ export class RoomSequencer {
       const commitTransaction = async (
         transaction: Transaction<Database>,
       ): Promise<CommitTransactionOutcome> => {
-        await requireActiveDeviceSession(transaction, principal, this.#now());
+        await requireActiveDeviceSession(transaction, principal, this.#now(), { lock: "share" });
         const capacityPolicy =
           envelope.operation.type === "tab.create" ? await lockCapacityPolicy(transaction) : null;
         const room = await transaction

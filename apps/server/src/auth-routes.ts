@@ -1,6 +1,4 @@
-import type { createDatabase } from "@syncaction/database";
 import {
-  hashOpaqueToken,
   IdentityError,
   type AccountActivationService,
   type AccountService,
@@ -90,8 +88,6 @@ export interface PublicAuthRouteOptions {
   accounts: AccountService;
   activation: AccountActivationService;
   authRateLimitMax: number;
-  db?: ReturnType<typeof createDatabase>;
-  onSessionRevoked?: (scope: { userId: string; deviceId?: string }) => Promise<void>;
 }
 
 export function registerPublicAuthRoutes(
@@ -134,45 +130,12 @@ export function registerPublicAuthRoutes(
   app.post("/v1/auth/logout", async (request, reply) => {
     const body = parseBody(refreshSchema, request.body);
     await options.accounts.logout(body);
-    if (
-      options.onSessionRevoked !== undefined &&
-      options.db !== undefined &&
-      typeof body.refreshToken === "string" &&
-      /^[A-Za-z0-9_-]{43}$/u.test(body.refreshToken)
-    ) {
-      const session = await options.db
-        .selectFrom("deviceSessions")
-        .select(["userId", "deviceId"])
-        .where("refreshTokenHash", "=", hashOpaqueToken(body.refreshToken))
-        .executeTakeFirst();
-      if (session !== undefined) {
-        await options.onSessionRevoked({
-          userId: session.userId,
-          deviceId: session.deviceId,
-        });
-      }
-    }
     return reply.status(204).send();
   });
 
   app.post("/v1/auth/password-reset/complete", authRateLimit, async (request, reply) => {
     const body = parseBody(resetSchema, request.body);
     await options.accounts.completePasswordReset(body);
-    if (
-      options.onSessionRevoked !== undefined &&
-      options.db !== undefined &&
-      typeof body.resetToken === "string" &&
-      /^[A-Za-z0-9_-]{43}$/u.test(body.resetToken)
-    ) {
-      const grant = await options.db
-        .selectFrom("passwordResetGrants")
-        .select("userId")
-        .where("tokenHash", "=", hashOpaqueToken(body.resetToken))
-        .executeTakeFirst();
-      if (grant !== undefined) {
-        await options.onSessionRevoked({ userId: grant.userId });
-      }
-    }
     return reply.status(204).send();
   });
 
@@ -194,7 +157,6 @@ export function registerPublicAuthRoutes(
       sessionId: principal.sessionId,
       ...body,
     });
-    await options.onSessionRevoked?.({ userId: principal.userId });
     return reply.status(204).send();
   });
 
@@ -206,7 +168,6 @@ export function registerPublicAuthRoutes(
       sessionId: principal.sessionId,
       ...body,
     });
-    await options.onSessionRevoked?.({ userId: principal.userId });
     return reply.status(204).send();
   });
 }

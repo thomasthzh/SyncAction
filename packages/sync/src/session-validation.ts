@@ -1,4 +1,9 @@
 import type { Database } from "@syncaction/database";
+import {
+  resolveActiveDeviceSession,
+  type ActiveDeviceSession,
+  type ResolveActiveDeviceSessionOptions,
+} from "@syncaction/identity";
 import { DeviceIdSchema } from "@syncaction/protocol";
 import type { Kysely, Transaction } from "kysely";
 import { SyncError } from "./errors.js";
@@ -13,10 +18,7 @@ export interface DeviceSessionPrincipal {
   sessionId: string;
 }
 
-export interface ActiveDeviceSessionUser {
-  username: string;
-  displayName: string;
-}
+export type ActiveDeviceSessionUser = ActiveDeviceSession;
 
 function isUuid(input: unknown): input is string {
   return typeof input === "string" && UUID_PATTERN.test(input);
@@ -44,6 +46,7 @@ export async function requireActiveDeviceSession(
   db: SessionDatabase,
   principalInput: DeviceSessionPrincipal,
   now: Date,
+  options?: ResolveActiveDeviceSessionOptions,
 ): Promise<ActiveDeviceSessionUser> {
   const principal = parseDeviceSessionPrincipal(principalInput);
   const nowMs = now.getTime();
@@ -51,55 +54,10 @@ export async function requireActiveDeviceSession(
     throw new SyncError("RECOVERY_REQUIRED");
   }
 
-  const session = await db
-    .selectFrom("deviceSessions")
-    .innerJoin("users", "users.id", "deviceSessions.userId")
-    .select([
-      "users.username",
-      "users.displayName",
-      "users.status",
-      "deviceSessions.tokenFamilyId",
-      "deviceSessions.expiresAt",
-      "deviceSessions.usedAt",
-      "deviceSessions.revokedAt",
-      "deviceSessions.replacedBySessionId",
-    ])
-    .where("deviceSessions.id", "=", principal.sessionId)
-    .where("users.id", "=", principal.userId)
-    .where("deviceSessions.userId", "=", principal.userId)
-    .where("deviceSessions.deviceId", "=", principal.deviceId)
-    .executeTakeFirst();
-  if (session === undefined || session.status !== "ACTIVE") {
+  const activeSession = await resolveActiveDeviceSession(db, principal, now, options);
+  if (activeSession === null) {
     throw new SyncError("SYNC_AUTH_REQUIRED");
   }
 
-  const originalIsActive =
-    session.usedAt === null && session.revokedAt === null && session.expiresAt.getTime() > nowMs;
-  let rotatedSuccessorIsActive = false;
-  if (
-    !originalIsActive &&
-    session.usedAt !== null &&
-    session.revokedAt === null &&
-    session.replacedBySessionId !== null
-  ) {
-    const successor = await db
-      .selectFrom("deviceSessions")
-      .select("id")
-      .where("userId", "=", principal.userId)
-      .where("deviceId", "=", principal.deviceId)
-      .where("tokenFamilyId", "=", session.tokenFamilyId)
-      .where("usedAt", "is", null)
-      .where("revokedAt", "is", null)
-      .where("expiresAt", ">", now)
-      .executeTakeFirst();
-    rotatedSuccessorIsActive = successor !== undefined;
-  }
-  if (!originalIsActive && !rotatedSuccessorIsActive) {
-    throw new SyncError("SYNC_AUTH_REQUIRED");
-  }
-
-  return {
-    username: session.username,
-    displayName: session.displayName,
-  };
+  return activeSession;
 }
