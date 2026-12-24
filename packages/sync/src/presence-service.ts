@@ -327,6 +327,11 @@ export class RoomPresenceService {
     return false;
   }
 
+  /**
+   * Returns the unordered set of user IDs with at least one non-expired entry
+   * (scoped to `roomId` when provided, or across all rooms when omitted).
+   * Callers must treat the returned set as unordered.
+   */
   public onlineUserIds(roomIdInput?: unknown): ReadonlySet<string> {
     const roomId = roomIdInput === undefined ? undefined : RoomIdSchema.parse(roomIdInput);
     const nowMs = this.#validatedNowMs();
@@ -352,6 +357,13 @@ export class RoomPresenceService {
     return users;
   }
 
+  /**
+   * Removes all stored entries owned by `socketId`.
+   * `onlineUserSetChanged` is evaluated against remaining stored entries in each affected room
+   * without consulting the clock; if another device for the same user is already expired but
+   * not yet swept, `onlineUserSetChanged` remains `false` here and becomes `true` when `sweep()`
+   * removes the expired entry.
+   */
   public removeSocket(socketIdInput: unknown): PresenceRoomMutationResult[] {
     const socketId = parseSocketId(socketIdInput);
     const roomsForSocket = this.#membersBySocket.get(socketId);
@@ -391,6 +403,11 @@ export class RoomPresenceService {
       });
   }
 
+  /**
+   * Removes all stored entries owned by `socketId` in `roomIdInput`.
+   * Like `removeSocket`, `onlineUserSetChanged` is evaluated against remaining stored entries
+   * in the room without consulting the clock.
+   */
   public removeSocketFromRoom(
     socketIdInput: unknown,
     roomIdInput: unknown,
@@ -639,6 +656,7 @@ function isUuid(input: unknown): input is string {
   return typeof input === "string" && UUID_PATTERN.test(input);
 }
 
+// Both userId and deviceId are validated UUIDs and therefore cannot contain ":".
 function memberKey(userId: string, deviceId: string): string {
   return `${userId}:${deviceId}`;
 }

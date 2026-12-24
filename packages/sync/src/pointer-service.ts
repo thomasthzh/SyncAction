@@ -90,7 +90,9 @@ export class RoomPointerService {
   readonly #leaseIdentityById = new Map<string, { roomId: string; memberKey: string }>();
   readonly #legacyPointersBySocket = new Map<string, Map<string, Set<string>>>();
   readonly #leasesBySocket = new Map<string, Map<string, Set<string>>>();
+  // Reclaimed by removeSocket() on socket disconnect.
   readonly #lastAcceptedAtBySocket = new Map<string, number>();
+  // Reclaimed by #deleteLease() on disconnect, lease replacement, or sweepLeases().
   readonly #legacyFrameSequenceByLease = new Map<string, number>();
 
   public constructor(options: RoomPointerServiceOptions) {
@@ -630,6 +632,7 @@ function droppedAck(roomId: string): PointerAck {
   });
 }
 
+// Both userId and deviceId are validated UUIDs (via PresenceRecord) and cannot contain ":".
 function memberKey(userId: string, deviceId: string): string {
   return `${userId}:${deviceId}`;
 }

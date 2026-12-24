@@ -391,4 +391,68 @@ describe("RoomPresenceService (room and socket indexing)", () => {
     expect(expiredSocketRemove.result).toEqual([]);
     expect(expiredSocketRemove.iterations).toBe(0);
   });
+
+  it("evaluates removeSocket and removeSocketFromRoom onlineUserSetChanged against stored entries and transitions on sweep", async () => {
+    const roomA = RoomIdSchema.parse(makeUuid("a003", 1));
+    const roomB = RoomIdSchema.parse(makeUuid("a003", 2));
+    const userAlice = makeUuid("d003", 1);
+    const device1 = DeviceIdSchema.parse(makeUuid("e003", 1));
+    const device2 = DeviceIdSchema.parse(makeUuid("e003", 2));
+
+    let nowMs = new Date("2026-07-27T00:00:00.000Z").getTime();
+    const service = new RoomPresenceService({
+      db: createFakeDb(
+        new Map([[userAlice, { id: userAlice, username: "alice", displayName: "Alice" }]]),
+      ),
+      now: () => new Date(nowMs),
+      leaseMs: 30_000,
+    });
+
+    // Register device1 at t=0 (expires at t=30_000) in roomA and roomB
+    await service.update({
+      principal: { userId: userAlice, deviceId: device1, sessionId },
+      socketId: "socket-dev1",
+      update: { type: "presence.update", protocolVersion: 1, roomId: roomA, logicalTabId: tabId },
+    });
+    await service.update({
+      principal: { userId: userAlice, deviceId: device1, sessionId },
+      socketId: "socket-dev1",
+      update: { type: "presence.update", protocolVersion: 1, roomId: roomB, logicalTabId: tabId },
+    });
+
+    // Register device2 at t=10_000 (expires at t=40_000) in roomA and roomB
+    nowMs += 10_000;
+    await service.update({
+      principal: { userId: userAlice, deviceId: device2, sessionId },
+      socketId: "socket-dev2-a",
+      update: { type: "presence.update", protocolVersion: 1, roomId: roomA, logicalTabId: tabId },
+    });
+    await service.update({
+      principal: { userId: userAlice, deviceId: device2, sessionId },
+      socketId: "socket-dev2-b",
+      update: { type: "presence.update", protocolVersion: 1, roomId: roomB, logicalTabId: tabId },
+    });
+
+    // Advance to t=35_000: device1 is expired (unswept), device2 is still active
+    nowMs += 25_000;
+    expect(service.onlineUserIds(roomA)).toEqual(new Set([userAlice]));
+    expect(service.onlineUserIds(roomB)).toEqual(new Set([userAlice]));
+
+    // Removing the last active device via removeSocket checks stored entries (clock-independent)
+    const removedViaSocket = service.removeSocket("socket-dev2-a");
+    expect(removedViaSocket).toHaveLength(1);
+    expect(removedViaSocket[0]?.onlineUserSetChanged).toBe(false);
+    expect(service.onlineUserIds(roomA)).toEqual(new Set());
+
+    // Removing the last active device via removeSocketFromRoom follows the same stored-entry contract
+    const removedViaRoom = service.removeSocketFromRoom("socket-dev2-b", roomB);
+    expect(removedViaRoom).not.toBeNull();
+    expect(removedViaRoom!.onlineUserSetChanged).toBe(false);
+    expect(service.onlineUserIds(roomB)).toEqual(new Set());
+
+    // Subsequent sweep removes the expired device1 entries and emits onlineUserSetChanged: true
+    const swept = service.sweep();
+    expect(swept.map((entry) => entry.delta.roomId)).toEqual([roomA, roomB]);
+    expect(swept.every((entry) => entry.onlineUserSetChanged)).toBe(true);
+  });
 });

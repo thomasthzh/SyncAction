@@ -720,4 +720,66 @@ describe("RoomPointerService", () => {
     expect(countIterations(() => pointers.removeSocket("socket-500")).iterations).toBe(0);
     expect(countIterations(() => pointers.removeSocketLeases("socket-500")).iterations).toBe(0);
   });
+
+  it("reclaims auxiliary socket rate-limit and legacy frame sequence state on disconnect and expiry", () => {
+    const pointers = createPointers({ minimumIntervalMs: 80 });
+
+    const first = pointers.update({
+      principal: principal(),
+      socketId: "socket-owner",
+      update,
+    });
+    expect(first.ack.accepted).toBe(true);
+    expect(first.frame?.seq).toBe(1);
+
+    // Within minimumIntervalMs, updates on the same socket are rate-limited
+    nowMs += 10;
+    const rateLimited = pointers.update({
+      principal: principal(),
+      socketId: "socket-owner",
+      update,
+    });
+    expect(rateLimited.ack.accepted).toBe(false);
+
+    // removeSocket reclaims #lastAcceptedAtBySocket so a reconnect is not rate-limited
+    expect(pointers.removeSocket("socket-owner")).toHaveLength(1);
+    const afterSocketRemove = pointers.update({
+      principal: principal(),
+      socketId: "socket-owner",
+      update,
+    });
+    expect(afterSocketRemove.ack.accepted).toBe(true);
+    // Lease was still active, so frame sequence continues on the same internal lease
+    expect(afterSocketRemove.leaseEvent?.lease.leaseId).toBe(first.leaseEvent?.lease.leaseId);
+    expect(afterSocketRemove.frame?.seq).toBe(2);
+
+    // removeSocketLeases deletes the lease and reclaims #legacyFrameSequenceByLease
+    expect(pointers.removeSocketLeases("socket-owner")).toHaveLength(1);
+    expect(pointers.removeSocket("socket-owner")).toHaveLength(1);
+
+    const afterLeaseRemove = pointers.update({
+      principal: principal(),
+      socketId: "socket-owner",
+      update,
+    });
+    expect(afterLeaseRemove.ack.accepted).toBe(true);
+    expect(afterLeaseRemove.leaseEvent?.lease.leaseId).not.toBe(first.leaseEvent?.lease.leaseId);
+    expect(afterLeaseRemove.frame?.seq).toBe(1);
+
+    // Expiry via sweepLeases also reclaims #legacyFrameSequenceByLease
+    nowMs += 3_000;
+    expect(pointers.sweepLeases()).toHaveLength(1);
+    expect(pointers.sweep()).toHaveLength(1);
+
+    const afterSweep = pointers.update({
+      principal: principal(),
+      socketId: "socket-owner",
+      update,
+    });
+    expect(afterSweep.ack.accepted).toBe(true);
+    expect(afterSweep.leaseEvent?.lease.leaseId).not.toBe(
+      afterLeaseRemove.leaseEvent?.lease.leaseId,
+    );
+    expect(afterSweep.frame?.seq).toBe(1);
+  });
 });
