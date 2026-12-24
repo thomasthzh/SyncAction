@@ -5,6 +5,10 @@ import type { PublicAccount } from "./account-service.js";
 import { IdentityError } from "./errors.js";
 import { hashPassword, verifyPassword } from "./passwords.js";
 import { parseDeviceId, parsePassword, parseUsername } from "./policy.js";
+import {
+  NULL_IDENTITY_REVOCATION_EVENT_SINK,
+  type IdentityRevocationEventSink,
+} from "./revocation-events.js";
 import { createOpaqueToken, hashOpaqueToken } from "./tokens.js";
 import { createTotpEnrollmentUri, openTotpSecret, sealTotpSecret, verifyTotp } from "./totp.js";
 
@@ -14,6 +18,7 @@ export interface AdminServiceOptions {
   db: IdentityDatabase;
   totpEncryptionKey: Uint8Array;
   now?: () => Date;
+  revocationEvents?: IdentityRevocationEventSink;
 }
 
 export interface BootstrapAdministratorInput {
@@ -127,6 +132,7 @@ export class AdminService {
   readonly #db: IdentityDatabase;
   readonly #totpEncryptionKey: Uint8Array;
   readonly #now: () => Date;
+  readonly #revocationEvents: IdentityRevocationEventSink;
   readonly #dummyPasswordHash: Promise<string>;
 
   public constructor(options: AdminServiceOptions) {
@@ -136,6 +142,7 @@ export class AdminService {
     this.#db = options.db;
     this.#totpEncryptionKey = options.totpEncryptionKey.slice();
     this.#now = options.now ?? (() => new Date());
+    this.#revocationEvents = options.revocationEvents ?? NULL_IDENTITY_REVOCATION_EVENT_SINK;
     this.#dummyPasswordHash = hashPassword(randomUUID());
   }
 
@@ -616,7 +623,7 @@ export class AdminService {
     const administratorId = parseDeviceId(input.administratorId);
     const userId = parseDeviceId(input.userId);
     const revokedAt = this.#now();
-    return this.#db.transaction().execute(async (transaction) => {
+    const affectedCount = await this.#db.transaction().execute(async (transaction) => {
       const administrator = await transaction
         .selectFrom("administrators")
         .select("id")
@@ -645,7 +652,7 @@ export class AdminService {
         update = update.where("deviceId", "=", deviceId);
       }
       const result = await update.executeTakeFirst();
-      const affectedCount = Number(result.numUpdatedRows);
+      const updatedRows = Number(result.numUpdatedRows);
       await transaction
         .insertInto("auditEvents")
         .values({
@@ -657,16 +664,22 @@ export class AdminService {
           targetId: user.id,
           details:
             deviceId === undefined
-              ? { affectedCount }
+              ? { affectedCount: updatedRows }
               : {
-                  affectedCount,
+                  affectedCount: updatedRows,
                   deviceId,
                 },
           createdAt: revokedAt,
         })
         .execute();
-      return affectedCount;
+      return updatedRows;
     });
+    this.#revocationEvents.publish({
+      type: "USER_SESSIONS_REVOKED",
+      userId,
+      ...(deviceId === undefined ? {} : { deviceId }),
+    });
+    return affectedCount;
   }
 
   async #transitionUser(
@@ -679,7 +692,7 @@ export class AdminService {
     const administratorId = parseDeviceId(input.administratorId);
     const userId = parseDeviceId(input.userId);
     const changedAt = this.#now();
-    return this.#db.transaction().execute(async (transaction) => {
+    const updated = await this.#db.transaction().execute(async (transaction) => {
       const administrator = await transaction
         .selectFrom("administrators")
         .select("id")
@@ -697,7 +710,7 @@ export class AdminService {
       if (user === undefined || !allowedStatuses.includes(user.status)) {
         throw new IdentityError("INVALID_ACCOUNT_TRANSITION");
       }
-      const updated = await transaction
+      const updatedUser = await transaction
         .updateTable("users")
         .set({
           status: newStatus,
@@ -739,7 +752,14 @@ export class AdminService {
           createdAt: changedAt,
         })
         .execute();
-      return updated;
+      return updatedUser;
     });
+    if (revokeSessions) {
+      this.#revocationEvents.publish({
+        type: "USER_REVOKED",
+        userId: updated.id,
+      });
+    }
+    return updated;
   }
 }

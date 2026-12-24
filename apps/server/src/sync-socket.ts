@@ -1,4 +1,8 @@
-import type { AuthenticatedPrincipal, AccountService } from "@syncaction/identity";
+import type {
+  AccountService,
+  AuthenticatedPrincipal,
+  IdentityRevocationEventBus,
+} from "@syncaction/identity";
 import {
   AnnotationAckSchema,
   AnnotationAckV2Schema,
@@ -175,6 +179,7 @@ export interface AttachSyncSocketOptions {
   danmaku: DanmakuService;
   previews: StrokePreviewService;
   productEvents: RoomProductEventBus;
+  revocationEvents?: IdentityRevocationEventBus;
   isPublicRoom: (roomId: string) => Promise<boolean>;
   operationRateLimitMax?: number;
   operationRateLimitWindowMs?: number;
@@ -182,8 +187,15 @@ export interface AttachSyncSocketOptions {
   pointerSweepIntervalMs?: number;
 }
 
+export interface DisconnectSocketsFilter {
+  userId: string;
+  deviceId?: string;
+  sessionId?: string;
+}
+
 export interface AttachedSyncSocket {
   closeMediaRoom(roomId: unknown): void;
+  disconnectSockets(filter: DisconnectSocketsFilter): void;
 }
 
 interface ErrorContext {
@@ -476,26 +488,6 @@ export function attachSyncSocket(
     });
   });
 
-  const unsubscribeProductEvents = options.productEvents.subscribe((message) => {
-    switch (message.type) {
-      case "ROOM_EVENT":
-        io.to(roomChannel(message.event.roomId)).emit("room.event", message.event);
-        break;
-      case "NOTIFICATION_CREATED":
-        io.to(userChannel(message.recipientUserId)).emit(
-          "notification.created",
-          message.notification,
-        );
-        break;
-      case "NOTIFICATION_READ":
-        io.to(userChannel(message.recipientUserId)).emit("notification.read", message.read);
-        break;
-      case "PUBLIC_ROOMS_INVALIDATED":
-        publicNamespace.emit("public-rooms.invalidated", message.message);
-        break;
-    }
-  });
-
   interface LegacyPresenceBridgeState {
     lastEmittedAtMs: number;
     timer: ReturnType<typeof setTimeout> | null;
@@ -717,6 +709,136 @@ export function attachSyncSocket(
       knownMediaRooms.delete(roomId);
     }
   };
+  interface SocketSyncState {
+    tail: Promise<void>;
+    activeCount: number;
+  }
+  const socketSyncState = new Map<string, SocketSyncState>();
+  const enqueueSocketRoomTask = (
+    socket: SyncSocket,
+    task: () => Promise<void> | void,
+  ): Promise<void> => {
+    const state = socketSyncState.get(socket.id);
+    if (state === undefined) {
+      return Promise.resolve();
+    }
+    const run = async (): Promise<void> => {
+      try {
+        await task();
+      } finally {
+        state.activeCount -= 1;
+      }
+    };
+    if (state.activeCount === 0) {
+      state.activeCount = 1;
+      const promise = run();
+      state.tail = promise;
+      return promise;
+    }
+    state.activeCount += 1;
+    state.tail = state.tail.then(run, run);
+    return state.tail;
+  };
+  const clearSocketPendingPointerFrames = (socketId: string): void => {
+    for (const [key, pending] of pendingPointerFrames) {
+      if (pending.socket.id === socketId) {
+        pendingPointerFrames.delete(key);
+      }
+    }
+  };
+  const leaveRoomChannels = (socket: SyncSocket, roomId: string): Promise<void> =>
+    Promise.all([
+      socket.leave(roomChannel(roomId)),
+      socket.leave(legacyPresenceChannel(roomId)),
+      socket.leave(v2PresenceChannel(roomId)),
+      socket.leave(legacyAnnotationChannel(roomId)),
+      socket.leave(v2AnnotationChannel(roomId)),
+    ]).then(() => undefined);
+  const clearSocketRoomCollaborationState = (
+    socket: SyncSocket,
+    roomId: string,
+    disconnecting: boolean,
+  ): void => {
+    clearSocketPendingPointerFrames(socket.id);
+    const mediaSnapshots = runMediaMutation(roomId, () =>
+      disconnecting ? options.media.removeSocket(socket.id) : options.media.leaveSocket(socket.id),
+    );
+    for (const snapshot of mediaSnapshots) {
+      broadcastMedia(snapshot);
+    }
+    for (const mutation of options.presence.removeSocket(socket.id)) {
+      handlePresenceMutation(mutation);
+    }
+    for (const clear of options.pointers.removeSocketLeases(socket.id)) {
+      broadcastPointerLeaseClear(clear);
+    }
+    for (const clear of options.pointers.removeSocket(socket.id)) {
+      broadcastPointerClear(clear);
+    }
+    for (const clear of options.previews.removeSocket(socket.id)) {
+      broadcastPreviewClear(clear);
+    }
+    clearMediaIfRoomOffline(roomId);
+  };
+  const evictRoomSockets = (roomId: string, userId?: string): void => {
+    for (const socket of io.sockets.sockets.values()) {
+      if (userId !== undefined && socket.data.principal.userId !== userId) {
+        continue;
+      }
+      const state = socketSyncState.get(socket.id);
+      if (
+        socket.data.roomId !== roomId &&
+        !isRoomTransitioning(socket) &&
+        (state === undefined || state.activeCount === 0)
+      ) {
+        continue;
+      }
+      void enqueueSocketRoomTask(socket, async () => {
+        if (socket.data.roomId !== roomId) {
+          return;
+        }
+        socket.data.roomTransitioning = true;
+        try {
+          delete socket.data.roomId;
+          socket.data.roomGeneration = (socket.data.roomGeneration ?? 0) + 1;
+          await leaveRoomChannels(socket, roomId);
+          clearSocketRoomCollaborationState(socket, roomId, false);
+        } catch (cause) {
+          app.log.error({ cause, roomId, socketId: socket.id }, "Failed to evict socket from room");
+        } finally {
+          socket.data.roomTransitioning = false;
+        }
+      });
+    }
+  };
+  const disconnectSockets = (filter: DisconnectSocketsFilter): void => {
+    for (const socket of [...io.sockets.sockets.values()]) {
+      const principal = socket.data.principal;
+      if (principal.userId !== filter.userId) {
+        continue;
+      }
+      if (filter.deviceId !== undefined && principal.deviceId !== filter.deviceId) {
+        continue;
+      }
+      if (filter.sessionId !== undefined && principal.sessionId !== filter.sessionId) {
+        continue;
+      }
+      void socket.leave(userChannel(principal.userId));
+      const previousRoomId = socket.data.roomId;
+      if (previousRoomId !== undefined) {
+        delete socket.data.roomId;
+        socket.data.roomGeneration = (socket.data.roomGeneration ?? 0) + 1;
+        void leaveRoomChannels(socket, previousRoomId);
+        clearSocketRoomCollaborationState(socket, previousRoomId, true);
+      } else {
+        clearSocketPendingPointerFrames(socket.id);
+        for (const snapshot of options.media.removeSocket(socket.id)) {
+          broadcastMedia(snapshot);
+        }
+      }
+      socket.disconnect(true);
+    }
+  };
   const closeMediaRoom = (roomId: unknown): void => {
     const parsedRoomId = RoomIdSchema.parse(roomId);
     const snapshot = runMediaMutation(parsedRoomId, () => options.media.closeRoom(parsedRoomId));
@@ -724,7 +846,49 @@ export function attachSyncSocket(
       broadcastMedia(snapshot);
     }
     knownMediaRooms.delete(parsedRoomId);
+    evictRoomSockets(parsedRoomId);
   };
+  const unsubscribeProductEvents = options.productEvents.subscribe((message) => {
+    switch (message.type) {
+      case "ROOM_EVENT":
+        io.to(roomChannel(message.event.roomId)).emit("room.event", message.event);
+        if (
+          message.event.kind === "ROOM_MEMBER_REMOVED" ||
+          message.event.kind === "ROOM_MEMBER_LEFT"
+        ) {
+          evictRoomSockets(message.event.roomId, message.event.userId);
+        } else if (message.event.kind === "ROOM_DISSOLVED") {
+          closeMediaRoom(message.event.roomId);
+        }
+        break;
+      case "NOTIFICATION_CREATED":
+        io.to(userChannel(message.recipientUserId)).emit(
+          "notification.created",
+          message.notification,
+        );
+        break;
+      case "NOTIFICATION_READ":
+        io.to(userChannel(message.recipientUserId)).emit("notification.read", message.read);
+        break;
+      case "PUBLIC_ROOMS_INVALIDATED":
+        publicNamespace.emit("public-rooms.invalidated", message.message);
+        break;
+    }
+  });
+  const unsubscribeRevocationEvents = options.revocationEvents?.subscribe((event) => {
+    switch (event.type) {
+      case "USER_REVOKED":
+        disconnectSockets({ userId: event.userId });
+        break;
+      case "USER_SESSIONS_REVOKED":
+        disconnectSockets({
+          userId: event.userId,
+          ...(event.deviceId === undefined ? {} : { deviceId: event.deviceId }),
+          ...(event.sessionId === undefined ? {} : { sessionId: event.sessionId }),
+        });
+        break;
+    }
+  });
   let inactiveRoomSweep: Promise<void> | undefined;
   const beginInactiveRoomSweep = (): void => {
     if (inactiveRoomSweep !== undefined) {
@@ -871,18 +1035,22 @@ export function attachSyncSocket(
     options.media.registerSocket(socket.id);
     socket.data.roomGeneration = 0;
     socket.data.roomTransitioning = false;
-    let roomSyncTail = Promise.resolve();
+    const syncState: SocketSyncState = {
+      tail: Promise.resolve(),
+      activeCount: 0,
+    };
+    socketSyncState.set(socket.id, syncState);
     const waitForRoomSync = async (): Promise<void> => {
       while (true) {
-        const pending = roomSyncTail;
+        const pending = syncState.tail;
         await pending;
-        if (pending === roomSyncTail) {
+        if (pending === syncState.tail) {
           return;
         }
       }
     };
     socket.on("room.sync", (request, ack) => {
-      roomSyncTail = roomSyncTail.then(async () => {
+      void enqueueSocketRoomTask(socket, async () => {
         const context: ErrorContext =
           typeof request === "object" && request !== null && "roomId" in request
             ? { roomId: request.roomId }
@@ -893,39 +1061,14 @@ export function attachSyncSocket(
             principal: socket.data.principal,
             request,
           });
+          if (!socket.connected) {
+            return;
+          }
           const roomId = result.type === "room.snapshot" ? result.state.roomId : result.roomId;
           const previousRoomId = socket.data.roomId;
           if (previousRoomId !== undefined && previousRoomId !== roomId) {
-            const mediaSnapshots = runMediaMutation(previousRoomId, () =>
-              options.media.leaveSocket(socket.id),
-            );
-            for (const snapshot of mediaSnapshots) {
-              broadcastMedia(snapshot);
-            }
-            for (const mutation of options.presence.removeSocket(socket.id)) {
-              handlePresenceMutation(mutation);
-            }
-            for (const clear of options.pointers.removeSocketLeases(socket.id)) {
-              broadcastPointerLeaseClear(clear);
-            }
-            for (const clear of options.pointers.removeSocket(socket.id)) {
-              broadcastPointerClear(clear);
-            }
-            for (const clear of options.previews.removeSocket(socket.id)) {
-              broadcastPreviewClear(clear);
-            }
-            clearMediaIfRoomOffline(previousRoomId);
-            await socket.leave(roomChannel(previousRoomId));
-            await socket.leave(
-              socket.data.realtimeProtocolVersion === 2
-                ? v2PresenceChannel(previousRoomId)
-                : legacyPresenceChannel(previousRoomId),
-            );
-            await socket.leave(
-              socket.data.realtimeProtocolVersion === 2
-                ? v2AnnotationChannel(previousRoomId)
-                : legacyAnnotationChannel(previousRoomId),
-            );
+            clearSocketRoomCollaborationState(socket, previousRoomId, false);
+            await leaveRoomChannels(socket, previousRoomId);
           }
           await socket.join(roomChannel(roomId));
           knownMediaRooms.add(roomId);
@@ -963,7 +1106,6 @@ export function attachSyncSocket(
           socket.data.roomTransitioning = false;
         }
       });
-      void roomSyncTail;
     });
 
     socket.on("operation.submit", async (envelopeInput, ack) => {
@@ -1606,32 +1748,28 @@ export function attachSyncSocket(
     });
 
     socket.on("disconnect", () => {
-      for (const [key, pending] of pendingPointerFrames) {
-        if (pending.socket.id === socket.id) {
-          pendingPointerFrames.delete(key);
+      socketSyncState.delete(socket.id);
+      const roomId = socket.data.roomId;
+      if (roomId !== undefined) {
+        delete socket.data.roomId;
+        clearSocketRoomCollaborationState(socket, roomId, true);
+      } else {
+        clearSocketPendingPointerFrames(socket.id);
+        for (const snapshot of options.media.removeSocket(socket.id)) {
+          broadcastMedia(snapshot);
         }
-      }
-      const mediaSnapshots =
-        socket.data.roomId === undefined
-          ? options.media.removeSocket(socket.id)
-          : runMediaMutation(socket.data.roomId, () => options.media.removeSocket(socket.id));
-      for (const snapshot of mediaSnapshots) {
-        broadcastMedia(snapshot);
-      }
-      for (const mutation of options.presence.removeSocket(socket.id)) {
-        handlePresenceMutation(mutation);
-      }
-      for (const clear of options.pointers.removeSocketLeases(socket.id)) {
-        broadcastPointerLeaseClear(clear);
-      }
-      for (const clear of options.pointers.removeSocket(socket.id)) {
-        broadcastPointerClear(clear);
-      }
-      for (const clear of options.previews.removeSocket(socket.id)) {
-        broadcastPreviewClear(clear);
-      }
-      if (socket.data.roomId !== undefined) {
-        clearMediaIfRoomOffline(socket.data.roomId);
+        for (const mutation of options.presence.removeSocket(socket.id)) {
+          handlePresenceMutation(mutation);
+        }
+        for (const clear of options.pointers.removeSocketLeases(socket.id)) {
+          broadcastPointerLeaseClear(clear);
+        }
+        for (const clear of options.pointers.removeSocket(socket.id)) {
+          broadcastPointerClear(clear);
+        }
+        for (const clear of options.previews.removeSocket(socket.id)) {
+          broadcastPreviewClear(clear);
+        }
       }
     });
   });
@@ -1644,6 +1782,7 @@ export function attachSyncSocket(
       pointerFrameFlush = undefined;
     }
     pendingPointerFrames.clear();
+    socketSyncState.clear();
     for (const state of legacyPresenceBridgeByRoom.values()) {
       if (state.timer !== null) {
         clearTimeout(state.timer);
@@ -1660,9 +1799,10 @@ export function attachSyncSocket(
     knownMediaRooms.clear();
     submissionsByDevice.clear();
     publicConnectionBuckets.clear();
+    unsubscribeRevocationEvents?.();
     unsubscribeProductEvents();
     await io.close();
   });
 
-  return { closeMediaRoom };
+  return { closeMediaRoom, disconnectSockets };
 }

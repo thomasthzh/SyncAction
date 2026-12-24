@@ -1,6 +1,10 @@
 import rateLimit from "@fastify/rate-limit";
 import type { createDatabase } from "@syncaction/database";
-import { AccountActivationService, type AccountService } from "@syncaction/identity";
+import {
+  AccountActivationService,
+  type AccountService,
+  type IdentityRevocationEventBus,
+} from "@syncaction/identity";
 import {
   NotificationService,
   RoomDiscoveryService,
@@ -43,6 +47,7 @@ export interface BuildPublicAppOptions {
   danmaku?: DanmakuService;
   previews?: StrokePreviewService;
   productEvents?: RoomProductEventBus;
+  revocationEvents?: IdentityRevocationEventBus;
   notifications?: NotificationService;
   discovery?: RoomDiscoveryService;
   authRateLimitMax?: number;
@@ -136,6 +141,9 @@ export async function buildPublicApp(options: BuildPublicAppOptions): Promise<Fa
     danmaku,
     previews,
     productEvents,
+    ...(options.revocationEvents === undefined
+      ? {}
+      : { revocationEvents: options.revocationEvents }),
     isPublicRoom: async (roomId) =>
       (await options.db
         .selectFrom("rooms")
