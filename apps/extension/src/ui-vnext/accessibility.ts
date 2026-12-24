@@ -63,13 +63,35 @@ export function installFocusTrap(dialog: HTMLElement, restoreTo: HTMLElement): (
   };
 }
 
-export function announce(message: string): void {
-  const region = document.getElementById("syncaction-live-status");
+export type LivePoliteness = "polite" | "assertive";
+
+const pendingAnnouncements = new Map<string, number>();
+
+export function announce(message: string, politeness: LivePoliteness = "polite"): void {
+  const regionId = politeness === "assertive" ? "syncaction-live-error" : "syncaction-live-status";
+  const region = document.getElementById(regionId);
   if (region === null) {
     return;
   }
+  const previousFrame = pendingAnnouncements.get(regionId);
+  if (previousFrame !== undefined && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(previousFrame);
+    pendingAnnouncements.delete(regionId);
+  }
   region.textContent = "";
-  queueMicrotask(() => {
-    region.textContent = message;
-  });
+  if (typeof requestAnimationFrame === "function") {
+    const frameId = requestAnimationFrame(() => {
+      pendingAnnouncements.delete(regionId);
+      if (region.isConnected) {
+        region.textContent = message;
+      }
+    });
+    pendingAnnouncements.set(regionId, frameId);
+  } else {
+    queueMicrotask(() => {
+      if (region.isConnected) {
+        region.textContent = message;
+      }
+    });
+  }
 }

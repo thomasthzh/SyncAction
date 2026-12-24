@@ -1,6 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { UiCommandResult } from "../ui/ui-protocol.js";
 import { announce } from "./accessibility.js";
+import { errorLabel } from "./components/actionable-status.js";
+
+export interface RunCommandOptions {
+  readonly announceError?: boolean;
+}
 
 /** Feedback for user-initiated commands; the ref also guards clicks in the same render. */
 export function useCommandFeedback() {
@@ -21,6 +26,7 @@ export function useCommandFeedback() {
     label: string,
     action: () => Promise<UiCommandResult>,
     successMessage?: string | (() => string),
+    options?: RunCommandOptions,
   ): Promise<UiCommandResult | null> {
     if (inFlight.current) return null;
     inFlight.current = true;
@@ -36,10 +42,18 @@ export function useCommandFeedback() {
         announce(text);
       } else if (!result.ok) {
         setErrorCode(result.errorCode);
+        if (options?.announceError === true) {
+          announce(errorLabel(result.errorCode), "assertive");
+        }
       }
       return result;
     } catch {
-      if (mounted.current) setErrorCode("NETWORK_ERROR");
+      if (mounted.current) {
+        setErrorCode("NETWORK_ERROR");
+        if (options?.announceError === true) {
+          announce(errorLabel("NETWORK_ERROR"), "assertive");
+        }
+      }
       return null;
     } finally {
       inFlight.current = false;

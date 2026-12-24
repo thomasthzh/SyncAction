@@ -198,6 +198,7 @@ export interface ActionableStatusProps {
   readonly id?: string;
   readonly onAction?: (action: StatusRecoveryAction) => void;
   readonly pending?: boolean;
+  readonly live?: boolean;
 }
 
 export function ActionableStatus({
@@ -206,15 +207,19 @@ export function ActionableStatus({
   id,
   onAction,
   pending = false,
+  live = true,
 }: ActionableStatusProps): preact.JSX.Element | null {
   const definition = statusCode === null ? null : (STATUS_DEFINITIONS[statusCode] ?? null);
   if (errorCode === null && definition === null) {
     return null;
   }
+  const role = live ? (errorCode === null ? "status" : "alert") : undefined;
   return (
     <div
       class={`inline-status ${errorCode === null ? "inline-status--info" : "inline-status--error"}`}
       id={id}
+      role={role}
+      aria-atomic={live ? "true" : undefined}
     >
       <span>{errorCode === null ? definition!.text : errorLabel(errorCode)}</span>
       {definition?.action !== null &&

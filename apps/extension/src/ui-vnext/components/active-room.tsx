@@ -462,7 +462,9 @@ export function ActiveRoom({
         </p>
       ) : null}
       {mediaView.notice === null ? null : (
-        <p class={`media-notice media-notice--${mediaView.notice.tone}`}>{mediaView.notice.text}</p>
+        <p class={`media-notice media-notice--${mediaView.notice.tone}`} role="status">
+          {mediaView.notice.text}
+        </p>
       )}
 
       {participation.phase !== null && workspace !== "watch" ? (

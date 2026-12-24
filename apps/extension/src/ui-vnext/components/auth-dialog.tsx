@@ -383,7 +383,7 @@ export function AuthDialog({
           </span>
         </button>
 
-        <div ref={feedbackRef} class="dialog-feedback" role="alert" tabIndex={-1}>
+        <div ref={feedbackRef} class="dialog-feedback" tabIndex={-1}>
           <ActionableStatus errorCode={errorCode} id="auth-error" />
         </div>
         {mode === "REGISTER" ? (
